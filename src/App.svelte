@@ -20,10 +20,16 @@
   const ERROR_BAR_HEIGHT = 24;
   const CLOSE_ANIM_MS = 215;
 
+  interface WindowAnchorState {
+    fixedCanvas: boolean;
+    anchorBottom: boolean;
+  }
+
   let snapshot = $state<PlayerSnapshot | null>(null);
   let lastSnapshotVersion = 0;
 
-  // Single tokenized transition controller owning all drawer animations & OS window resizes
+  // Single tokenized transition controller owning all drawer animations & OS window regions/resizes
+  let fixedCanvas = $state(false);
   let drawerTargetOpen = $state(false);
   let drawerMounted = $state(false);
   let drawerExpanded = $state(false);
@@ -70,6 +76,12 @@
     return DRAWER_HEADER_HEIGHT + listHeight + DRAWER_VPAD;
   });
 
+  function computeCollapsedHeight(): number {
+    const hasErr = Boolean(errorMsg) && !isMini;
+    const extraErr = hasErr ? ERROR_BAR_HEIGHT : 0;
+    return (isMini ? CAPSULE_HEIGHT : CARD_HEIGHT + extraErr) + WINDOW_PAD * 2;
+  }
+
   function computeWindowDimensions(withDrawer: boolean) {
     const hasErr = Boolean(errorMsg) && !isMini;
     const extraErr = hasErr ? ERROR_BAR_HEIGHT : 0;
@@ -91,8 +103,20 @@
     };
   }
 
+  async function syncDrawerRegion(open: boolean) {
+    if (!fixedCanvas) return;
+    try {
+      await invoke('set_drawer_region', {
+        open,
+        collapsedHeight: computeCollapsedHeight(),
+      });
+    } catch {
+      // ignore if window is transitioning
+    }
+  }
+
   async function applyWindowSize(withDrawer: boolean, anchorBottom: boolean) {
-    if (!snapshot) return;
+    if (!snapshot || fixedCanvas) return;
     const { width, height } = computeWindowDimensions(withDrawer);
     try {
       await invoke('resize_player_window', { width, height, anchorBottom });
@@ -151,9 +175,13 @@
     cancelPendingMotion();
     drawerTargetOpen = true;
 
-    // If interrupting an in-progress close (or already expanded window), re-expand cleanly in place
+    // If interrupting an in-progress close, re-expand smoothly in place
     if (drawerMounted) {
       isTransitioning = false;
+      if (fixedCanvas) {
+        await syncDrawerRegion(true);
+        if (token !== transitionToken) return;
+      }
       drawerExpanded = true;
       await tick();
       if (token !== transitionToken) return;
@@ -163,7 +191,12 @@
     }
 
     isTransitioning = true;
-    if (!windowExpanded) {
+
+    if (fixedCanvas) {
+      // Windows zero-flicker path: NEVER resize HWND! Just unclip SetWindowRgn (<0.05ms) and animate in GPU!
+      await syncDrawerRegion(true);
+      if (token !== transitionToken) return;
+    } else if (!windowExpanded) {
       const { extraHeight } = computeWindowDimensions(true);
       let upward = false;
       try {
@@ -173,22 +206,19 @@
       }
       if (token !== transitionToken) return;
 
-      // 1. Apply bottom-anchoring BEFORE resizing so the card NEVER teleports to top edge!
       drawerUpward = upward;
       await tick();
       if (token !== transitionToken) return;
 
-      // 2. Atomically expand transparent OS window (anchored so pill/card stays pixel-frozen!)
       await applyWindowSize(true, upward);
       if (token !== transitionToken) return;
       windowExpanded = true;
 
-      // 3. Let WebView2 commit the resized transparent surface before mounting & animating
       await nextFrame();
       if (token !== transitionToken) return;
     }
 
-    // 4. Mount drawer collapsed (0fr, opacity 0), position list scroll cleanly, then glide open
+    // Mount drawer collapsed (0fr, opacity 0), position list scroll cleanly, then glide open
     drawerMounted = true;
     drawerExpanded = false;
     await tick();
@@ -211,9 +241,11 @@
     drawerTargetOpen = false;
     const wasUpward = drawerUpward;
 
-    // If cancelled before drawer even mounted (during initial resize frame), shrink cleanly right away
     if (!drawerMounted) {
-      if (windowExpanded) {
+      if (fixedCanvas) {
+        syncDrawerRegion(false);
+        isTransitioning = false;
+      } else if (windowExpanded) {
         isTransitioning = true;
         (async () => {
           await applyWindowSize(false, wasUpward);
@@ -238,23 +270,26 @@
       closeTimer = null;
       if (token !== transitionToken) return;
 
-      // 1. Unmount collapsed 0px drawer WHILE keeping drawerUpward=true so card stays pinned at bottom!
       drawerMounted = false;
       await tick();
       if (token !== transitionToken) return;
 
-      // 2. Atomically shrink transparent OS window back to collapsed bounds (bottom anchored if upward)
-      if (windowExpanded) {
-        await applyWindowSize(false, wasUpward);
+      if (fixedCanvas) {
+        // Windows zero-flicker path: clip SetWindowRgn back to collapsed card rect (ZERO WM_SIZE!)
+        await syncDrawerRegion(false);
         if (token !== transitionToken) return;
-        windowExpanded = false;
+        isTransitioning = false;
+      } else {
+        if (windowExpanded) {
+          await applyWindowSize(false, wasUpward);
+          if (token !== transitionToken) return;
+          windowExpanded = false;
+        }
+        await nextFrame();
+        if (token !== transitionToken) return;
+        drawerUpward = false;
+        isTransitioning = false;
       }
-
-      // 3. Reset upward anchor ONLY AFTER the shrunk window frame is committed!
-      await nextFrame();
-      if (token !== transitionToken) return;
-      drawerUpward = false;
-      isTransitioning = false;
     }, CLOSE_ANIM_MS);
   }
 
@@ -322,7 +357,9 @@
     windowExpanded = false;
     drawerExpanded = false;
     drawerMounted = false;
-    drawerUpward = false;
+    if (!fixedCanvas) {
+      drawerUpward = false;
+    }
     try {
       await invoke('set_mini_mode', { miniMode: !isMini });
     } catch (e) {
@@ -407,8 +444,7 @@
     }
   }
 
-  // Only adjust OS window size on dynamic content changes (channel count / error strip)
-  // when NOT inside an active drawer open/close animation, so transition anchoring is never raced!
+  // Sync region or non-Windows window bounds on dynamic content changes when idle
   let prevContentKey = '';
   $effect(() => {
     if (!snapshot) return;
@@ -417,7 +453,13 @@
     prevContentKey = nextKey;
 
     if (isTransitioning) return;
-    if (drawerMounted && drawerExpanded) {
+    if (fixedCanvas) {
+      if (!drawerMounted) {
+        syncDrawerRegion(false);
+      } else {
+        tick().then(updateScrollMasks);
+      }
+    } else if (drawerMounted && drawerExpanded) {
       applyWindowSize(true, drawerUpward);
       tick().then(updateScrollMasks);
     } else if (!drawerMounted) {
@@ -435,24 +477,55 @@
   }
 
   onMount(() => {
-    let unlisten: (() => void) | null = null;
+    let unlistenState: (() => void) | null = null;
+    let unlistenAnchor: (() => void) | null = null;
     let disposed = false;
 
     (async () => {
-      // Subscribe BEFORE fetching initial snapshot so zero state transitions can slip through!
-      const stop = await listen<PlayerSnapshot>('player-state', (event) => {
+      // Subscribe BEFORE fetching initial state so zero transitions slip through
+      const stopState = await listen<PlayerSnapshot>('player-state', (event) => {
         applySnapshot(event.payload);
       });
       if (disposed) {
-        stop();
+        stopState();
         return;
       }
-      unlisten = stop;
+      unlistenState = stopState;
+
+      const stopAnchor = await listen<WindowAnchorState>('window-anchor-changed', (event) => {
+        fixedCanvas = event.payload.fixedCanvas;
+        if (event.payload.fixedCanvas) {
+          drawerUpward = event.payload.anchorBottom;
+        }
+      });
+      if (disposed) {
+        stopAnchor();
+        return;
+      }
+      unlistenAnchor = stopAnchor;
 
       try {
+        const anchor = await invoke<WindowAnchorState>('get_window_anchor_state');
+        fixedCanvas = anchor.fixedCanvas;
+        if (anchor.fixedCanvas) {
+          drawerUpward = anchor.anchorBottom;
+        }
+
         const snap = await invoke<PlayerSnapshot>('get_player_snapshot');
         applySnapshot(snap);
-        await applyWindowSize(false, false);
+        if (anchor.fixedCanvas) {
+          await syncDrawerRegion(false);
+        } else {
+          await applyWindowSize(false, false);
+        }
+
+        await tick();
+        await nextFrame();
+        if (!disposed) {
+          const win = getCurrentWindow();
+          await win.show();
+          await win.setFocus();
+        }
       } catch (e) {
         console.error('Failed to load initial snapshot', e);
       }
@@ -462,7 +535,8 @@
       disposed = true;
       ++transitionToken;
       cancelPendingMotion();
-      if (unlisten) unlisten();
+      if (unlistenState) unlistenState();
+      if (unlistenAnchor) unlistenAnchor();
     };
   });
 </script>

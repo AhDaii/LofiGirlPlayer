@@ -10,9 +10,10 @@ use crate::config::{build_http_client, AppConfig, CustomChannelConfig, ProxyMode
 use crate::system::media_controls::{MediaCommand, MediaControlsController};
 use crate::system::tray::{refresh_tray, setup_tray};
 use crate::system::window_manager::{
-    close_settings_window, collapsed_size, create_or_show_main_window, hide_main_window,
+    close_settings_window, create_or_show_main_window, current_anchor_state, hide_main_window,
     is_left_mouse_button_down, is_main_window_visible, is_programmatic_move_active,
-    open_settings_window, resize_main_window, should_open_drawer_upward, snap_and_get_position,
+    open_settings_window, resize_main_window, set_drawer_open_region, should_open_drawer_upward,
+    snap_and_get_position, switch_mode_window_size, WindowAnchorState,
 };
 use crate::youtube::discovery::fetch_lofigirl_live_channels;
 use crate::youtube::{builtin_fallback_channels, channel_from_custom, Channel};
@@ -612,10 +613,26 @@ async fn set_mini_mode(
     mini_mode: bool,
 ) -> Result<(), String> {
     ctrl.config.write().await.mini_mode = mini_mode;
-    let (w, h) = collapsed_size(mini_mode);
-    resize_main_window(&app, w, h, false)?;
+    switch_mode_window_size(&app, mini_mode)?;
     ctrl.save_config_snapshot().await;
     ctrl.broadcast(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_window_anchor_state() -> WindowAnchorState {
+    current_anchor_state()
+}
+
+#[tauri::command]
+async fn set_drawer_region(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    open: bool,
+    collapsed_height: Option<f64>,
+) -> Result<(), String> {
+    let mini_mode = ctrl.config.read().await.mini_mode;
+    set_drawer_open_region(&app, open, collapsed_height, mini_mode);
     Ok(())
 }
 
@@ -1079,6 +1096,8 @@ pub fn run() {
             refresh_channels,
             set_always_on_top,
             set_mini_mode,
+            get_window_anchor_state,
+            set_drawer_region,
             check_drawer_upward,
             resize_player_window,
             finish_window_drag,
@@ -1148,8 +1167,7 @@ async fn handle_tray_action(app: &AppHandle, ctrl: &Arc<AppController>, menu_id:
                 cfg.mini_mode = !cfg.mini_mode;
                 cfg.mini_mode
             };
-            let (w, h) = collapsed_size(next_mini);
-            let _ = resize_main_window(app, w, h, false);
+            let _ = switch_mode_window_size(app, next_mini);
             ctrl.save_config_snapshot().await;
             ctrl.broadcast(app).await;
         }
