@@ -3,7 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import type { Channel, PlayerSnapshot } from './lib/types';
+  import type { Channel, PlayerSnapshot, UpdateInfo } from './lib/types';
   import { getFallbackArtDataUri } from './lib/art';
 
   interface DrawerStatePayload {
@@ -15,6 +15,7 @@
   let snapshot = $state<PlayerSnapshot | null>(null);
   let lastSnapshotVersion = -1;
   let drawerOpen = $state(false);
+  let updateInfo = $state<UpdateInfo | null>(null);
   let failedThumbs = $state<Record<string, boolean>>({});
   let localVolume = $state(0.72);
   let draggingVolume = $state(false);
@@ -41,6 +42,11 @@
   const tintSoft = $derived(currentChannel?.tintSoft ?? 'rgba(245,158,11,0.18)');
   const tintRing = $derived(currentChannel?.tintRing ?? 'rgba(245,158,11,0.45)');
   const errorMsg = $derived(snapshot?.diagnostics.error ?? null);
+  const availableUpdateVersion = $derived(
+    updateInfo && (updateInfo.status === 'available' || updateInfo.status === 'ready')
+      ? updateInfo.latestVersion
+      : null,
+  );
 
   async function toggleDrawer() {
     try {
@@ -174,6 +180,7 @@
   onMount(() => {
     let unlistenState: (() => void) | null = null;
     let unlistenDrawer: (() => void) | null = null;
+    let unlistenUpdate: (() => void) | null = null;
     let disposed = false;
 
     (async () => {
@@ -195,15 +202,26 @@
       }
       unlistenDrawer = stopDrawer;
 
+      const stopUpdate = await listen<UpdateInfo>('update-state', (event) => {
+        updateInfo = event.payload;
+      });
+      if (disposed) {
+        stopUpdate();
+        return;
+      }
+      unlistenUpdate = stopUpdate;
+
       try {
-        const [snap, dState] = await Promise.all([
+        const [snap, dState, upd] = await Promise.all([
           invoke<PlayerSnapshot>('get_player_snapshot'),
           invoke<DrawerStatePayload>('get_drawer_state'),
+          invoke<UpdateInfo>('get_update_info').catch(() => null),
         ]);
         if (disposed) return;
 
         applySnapshot(snap);
         drawerOpen = dState.open;
+        updateInfo = upd;
 
         await tick();
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -222,6 +240,7 @@
       if (volTimer) clearTimeout(volTimer);
       if (unlistenState) unlistenState();
       if (unlistenDrawer) unlistenDrawer();
+      if (unlistenUpdate) unlistenUpdate();
     };
   });
 </script>
@@ -385,10 +404,19 @@
                 <svg class="ico-xs" viewBox="0 0 24 24"><path d="M19 11H5v2h14v-2z" /></svg>
               </button>
 
-              <button class="micro-btn" onclick={handleOpenSettings} title="设置">
+              <button
+                class="micro-btn settings-btn"
+                onclick={handleOpenSettings}
+                title={availableUpdateVersion
+                  ? `发现新版本 v${availableUpdateVersion} — 点击打开设置更新`
+                  : '设置'}
+              >
                 <svg class="ico-xs" viewBox="0 0 24 24">
                   <path d="M19.14 12.94a7.43 7.43 0 0 0 .05-.94 7.43 7.43 0 0 0-.05-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.28 7.28 0 0 0-1.63-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.7 8.84a.5.5 0 0 0 .12.64l2.03 1.58a7.43 7.43 0 0 0-.05.94c0 .32.02.63.05.94L2.82 14.52a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.5.39 1.05.71 1.63.94l.36 2.54c.04.24.25.42.49.42h3.84c.24 0 .45-.18.49-.42l.36-2.54c.58-.23 1.13-.55 1.63-.94l2.39.96c.22.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z" />
                 </svg>
+                {#if availableUpdateVersion}
+                  <span class="upd-badge"></span>
+                {/if}
               </button>
 
               <button class="micro-btn" onclick={handleHideToTray} title="收起至托盘后台（极省内存）">
@@ -682,6 +710,21 @@
 
   .micro-btn.active {
     color: var(--tint);
+  }
+
+  .settings-btn {
+    position: relative;
+  }
+
+  .upd-badge {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #22c55e;
+    box-shadow: 0 0 6px rgba(34, 197, 94, 0.9);
   }
 
   .a3-row2 {

@@ -106,6 +106,12 @@ pub struct AppConfig {
     pub ytdlp_path: String,
     #[serde(default)]
     pub custom_channels: Vec<CustomChannelConfig>,
+    /// Silently check GitHub Releases for new versions after startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Automatically download signed update packages in the background when a new version is found.
+    #[serde(default)]
+    pub auto_download_updates: bool,
 }
 
 fn default_volume() -> f32 {
@@ -145,6 +151,8 @@ impl Default for AppConfig {
             proxy_url: String::new(),
             ytdlp_path: String::new(),
             custom_channels: Vec::new(),
+            auto_check_updates: true,
+            auto_download_updates: false,
         }
     }
 }
@@ -209,6 +217,10 @@ pub fn build_http_client(
     proxy_url: &str,
     read_timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(8))
         .read_timeout(std::time::Duration::from_secs(read_timeout_secs.max(10)))

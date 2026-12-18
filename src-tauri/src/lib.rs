@@ -9,6 +9,7 @@ use crate::audio::{AudioEngine, PlaybackStatus, StreamDiagnostics};
 use crate::config::{build_http_client, AppConfig, CustomChannelConfig, ProxyMode};
 use crate::system::media_controls::{MediaCommand, MediaControlsController};
 use crate::system::tray::{refresh_tray, setup_tray};
+use crate::system::updater::{open_releases_page, UpdateInfo, UpdateManager, UpdateStateKind};
 use crate::system::window_manager::{
     close_settings_window, commit_hide_drawer as wm_commit_hide_drawer,
     create_or_show_main_window, current_drawer_state, hide_drawer_immediately, hide_main_window,
@@ -64,6 +65,7 @@ struct TraySyncKey {
     visible: bool,
     mini_mode: bool,
     channel_ids: Vec<String>,
+    available_update: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,7 @@ pub struct AppController {
     pub last_refreshed_at: RwLock<Option<u64>>,
     pub live_discovery_error: RwLock<Option<String>>,
     pub audio: AudioEngine,
+    pub updater: UpdateManager,
     pub media_controls: Mutex<Option<MediaControlsController>>,
     state_version: AtomicU64,
     drag_move_seq: AtomicU64,
@@ -126,6 +129,7 @@ impl AppController {
             last_refreshed_at: RwLock::new(None),
             live_discovery_error: RwLock::new(None),
             audio,
+            updater: UpdateManager::default(),
             media_controls: Mutex::new(None),
             state_version: AtomicU64::new(1),
             drag_move_seq: AtomicU64::new(0),
@@ -179,12 +183,20 @@ impl AppController {
 
         // Diff tray state before rebuilding OS menu (avoids spamming menu rebuilds on volume drag!)
         let visible = is_main_window_visible(app);
+        let upd_snap = self.updater.snapshot().await;
+        let available_update = match upd_snap.status {
+            UpdateStateKind::Available | UpdateStateKind::Downloading | UpdateStateKind::Ready => {
+                upd_snap.latest_version.clone()
+            }
+            _ => None,
+        };
         let tray_key = TraySyncKey {
             current_id: snap.current_channel_id.clone(),
             status: snap.status.clone(),
             visible,
             mini_mode: snap.config.mini_mode,
             channel_ids: snap.channels.iter().take(12).map(|c| c.id.clone()).collect(),
+            available_update: available_update.clone(),
         };
         let tray_changed = self
             .last_tray_key
@@ -207,6 +219,7 @@ impl AppController {
                 &snap.status,
                 visible,
                 snap.config.mini_mode,
+                available_update.as_deref(),
             );
         }
 
@@ -772,6 +785,8 @@ async fn update_settings(
         cfg.proxy_mode = new_config.proxy_mode.clone();
         cfg.proxy_url = new_config.proxy_url.clone();
         cfg.ytdlp_path = new_config.ytdlp_path.clone();
+        cfg.auto_check_updates = new_config.auto_check_updates;
+        cfg.auto_download_updates = new_config.auto_download_updates;
     }
 
     if always_on_top_changed {
@@ -895,12 +910,63 @@ async fn test_network_connection(
     }
 }
 
+#[tauri::command]
+async fn get_update_info(ctrl: State<'_, Arc<AppController>>) -> Result<UpdateInfo, String> {
+    Ok(ctrl.updater.snapshot().await)
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<UpdateInfo, String> {
+    let (proxy_mode, proxy_url, auto_dl) = {
+        let cfg = ctrl.config.read().await;
+        (
+            cfg.proxy_mode.clone(),
+            cfg.proxy_url.clone(),
+            cfg.auto_download_updates,
+        )
+    };
+    let res = ctrl
+        .updater
+        .check_for_updates(&app, &proxy_mode, &proxy_url, false, auto_dl)
+        .await;
+    ctrl.broadcast(&app).await;
+    res
+}
+
+#[tauri::command]
+async fn install_available_update(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    let (proxy_mode, proxy_url) = {
+        let cfg = ctrl.config.read().await;
+        (cfg.proxy_mode.clone(), cfg.proxy_url.clone())
+    };
+    let ctrl_ref = ctrl.inner().clone();
+    ctrl.updater
+        .download_and_install(&app, &proxy_mode, &proxy_url, || async move {
+            ctrl_ref.audio.cancel_prewarm();
+            let _ = ctrl_ref.audio.pause_or_stop(50).await;
+            ctrl_ref.save_config_snapshot().await;
+        })
+        .await
+}
+
+#[tauri::command]
+fn open_release_page() -> Result<(), String> {
+    open_releases_page()
+}
+
 // ============================================================================
 // Application Entry Point
 // ============================================================================
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -1028,6 +1094,37 @@ pub fn run() {
                     let client = ctrl_for_boot.shared_http_client().await;
                     if let Some(ch) = list.into_iter().find(|c| c.id == target_id) {
                         ctrl_for_boot.audio.prewarm_channels(vec![ch], client, cfg);
+                    }
+                }
+            });
+
+            // 5. Silent one-shot background update check 6s after startup (zero idle RAM once done)
+            let ctrl_for_upd = controller.clone();
+            let app_for_upd = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                let (enabled, auto_dl, proxy_mode, proxy_url) = {
+                    let cfg = ctrl_for_upd.config.read().await;
+                    (
+                        cfg.auto_check_updates,
+                        cfg.auto_download_updates,
+                        cfg.proxy_mode.clone(),
+                        cfg.proxy_url.clone(),
+                    )
+                };
+                if !enabled {
+                    return;
+                }
+                if let Ok(info) = ctrl_for_upd
+                    .updater
+                    .check_for_updates(&app_for_upd, &proxy_mode, &proxy_url, true, auto_dl)
+                    .await
+                {
+                    if matches!(
+                        info.status,
+                        UpdateStateKind::Available | UpdateStateKind::Ready
+                    ) {
+                        ctrl_for_upd.broadcast(&app_for_upd).await;
                     }
                 }
             });
@@ -1175,6 +1272,10 @@ pub fn run() {
             add_custom_channel,
             remove_custom_channel,
             test_network_connection,
+            get_update_info,
+            check_for_updates,
+            install_available_update,
+            open_release_page,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Lofi Girl Player")
@@ -1234,7 +1335,7 @@ async fn handle_tray_action(app: &AppHandle, ctrl: &Arc<AppController>, menu_id:
             ctrl.save_config_snapshot().await;
             ctrl.broadcast(app).await;
         }
-        "open_settings" => {
+        "update_now" | "open_settings" => {
             let _ = open_settings_window(app);
         }
         "quit" => {

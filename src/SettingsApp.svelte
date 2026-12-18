@@ -9,6 +9,7 @@
     PlayerSnapshot,
     ProxyMode,
     ProxyTestResult,
+    UpdateInfo,
   } from './lib/types';
 
   type TabId = 'general' | 'audio' | 'channels' | 'network';
@@ -30,6 +31,60 @@
   // Network test state
   let testingNet = $state(false);
   let netResult = $state<ProxyTestResult | null>(null);
+
+  // Online updater state
+  let updateInfo = $state<UpdateInfo | null>(null);
+
+  const updateBusy = $derived(
+    updateInfo?.status === 'checking' ||
+      updateInfo?.status === 'downloading' ||
+      updateInfo?.status === 'installing',
+  );
+  const updateHasNew = $derived(
+    updateInfo?.status === 'available' || updateInfo?.status === 'ready',
+  );
+  const updateProgressPct = $derived.by(() => {
+    if (!updateInfo) return 0;
+    if (updateInfo.status === 'ready' || updateInfo.status === 'installing') return 100;
+    if (!updateInfo.totalBytes || updateInfo.totalBytes <= 0) return 0;
+    return Math.min(100, Math.round((updateInfo.downloadedBytes / updateInfo.totalBytes) * 100));
+  });
+
+  function formatBytesMb(bytes: number): string {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  async function handleCheckUpdates() {
+    try {
+      const info = await invoke<UpdateInfo>('check_for_updates');
+      updateInfo = info;
+      if (info.status === 'up_to_date') {
+        showToast(`当前已是最新版本 v${info.currentVersion}`);
+      } else if (info.status === 'available' && info.latestVersion) {
+        showToast(`发现新版本 v${info.latestVersion}`);
+      } else if (info.status === 'ready' && info.latestVersion) {
+        showToast(`v${info.latestVersion} 已下载并校验完成`);
+      }
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function handleInstallUpdate() {
+    try {
+      await invoke('install_available_update');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function handleOpenReleasePage() {
+    try {
+      await invoke('open_release_page');
+    } catch (err) {
+      showToast(`打开页面失败: ${String(err)}`);
+    }
+  }
 
   const SWATCHES = ['#f59e0b', '#c084fc', '#60a5fa', '#fb7185', '#34d399', '#fb923c'];
 
@@ -188,6 +243,7 @@
 
   onMount(() => {
     let unlisten: (() => void) | null = null;
+    let unlistenUpdate: (() => void) | null = null;
     let disposed = false;
 
     (async () => {
@@ -201,9 +257,22 @@
       }
       unlisten = stop;
 
+      const stopUpd = await listen<UpdateInfo>('update-state', (ev) => {
+        updateInfo = ev.payload;
+      });
+      if (disposed) {
+        stopUpd();
+        return;
+      }
+      unlistenUpdate = stopUpd;
+
       try {
-        const snap = await invoke<PlayerSnapshot>('get_player_snapshot');
+        const [snap, upd] = await Promise.all([
+          invoke<PlayerSnapshot>('get_player_snapshot'),
+          invoke<UpdateInfo>('get_update_info').catch(() => null),
+        ]);
         applySettingsSnapshot(snap);
+        updateInfo = upd;
       } catch (e) {
         console.error('Failed to load settings snapshot', e);
       }
@@ -227,6 +296,7 @@
     return () => {
       disposed = true;
       if (unlisten) unlisten();
+      if (unlistenUpdate) unlistenUpdate();
     };
   });
 </script>
@@ -249,6 +319,9 @@
       <span class="brand-dot"></span>
       <span class="brand-name">Lofi Girl Player</span>
       <span class="brand-sub">设置</span>
+      {#if updateInfo}
+        <span class="ver-pill">v{updateInfo.currentVersion}</span>
+      {/if}
     </div>
     <button class="close-btn" onclick={handleClose} title="关闭设置并释放内存">
       <svg viewBox="0 0 24 24" class="ico">
@@ -349,6 +422,101 @@
                 type="checkbox"
                 checked={draft.destroyWebviewOnHide}
                 onchange={(e) => patchConfig({ destroyWebviewOnHide: e.currentTarget.checked })}
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="group">
+          <div class="row col-row">
+            <div class="row-top">
+              <div class="row-info">
+                <div class="row-title upd-title">
+                  <span>版本与在线更新</span>
+                  {#if updateInfo}
+                    <span class="ver-tag">v{updateInfo.currentVersion}</span>
+                  {/if}
+                  {#if updateHasNew && updateInfo?.latestVersion}
+                    <span class="ver-tag new">→ v{updateInfo.latestVersion}</span>
+                  {/if}
+                </div>
+                <div class="row-desc">
+                  {#if !updateInfo || updateInfo.status === 'idle'}
+                    支持 GitHub Releases 签名校验与原地自动更新（跟随当前网络代理设置）
+                  {:else if updateInfo.status === 'checking'}
+                    正在连接 GitHub Releases 检查最新版本...
+                  {:else if updateInfo.status === 'up_to_date'}
+                    <span class="ok-text">当前已是最新版本 (v{updateInfo.currentVersion})</span>
+                  {:else if updateInfo.status === 'available'}
+                    <span class="ok-text">发现新版本 v{updateInfo.latestVersion}，点击即可校验签名并自动更新</span>
+                  {:else if updateInfo.status === 'downloading'}
+                    正在下载 v{updateInfo.latestVersion ?? ''} · {formatBytesMb(updateInfo.downloadedBytes)}{updateInfo.totalBytes ? ` / ${formatBytesMb(updateInfo.totalBytes)} (${updateProgressPct}%)` : ''}
+                  {:else if updateInfo.status === 'ready'}
+                    <span class="ok-text">v{updateInfo.latestVersion} 已下载并校验签名完成，点击立即安装并重启</span>
+                  {:else if updateInfo.status === 'installing'}
+                    正在安装更新并准备重启，请稍候...
+                  {:else if updateInfo.status === 'error'}
+                    <span class="err-text">{updateInfo.error ?? '检查更新失败'}</span>
+                  {/if}
+                </div>
+              </div>
+              <div class="upd-actions">
+                {#if updateHasNew}
+                  <button class="primary-btn upd-btn" disabled={updateBusy} onclick={handleInstallUpdate}>
+                    {updateInfo?.status === 'ready' ? '立即安装重启' : '下载并更新'}
+                  </button>
+                {:else}
+                  <button class="ghost-btn" disabled={updateBusy} onclick={handleCheckUpdates}>
+                    {updateInfo?.status === 'checking' ? '检查中...' : updateInfo?.status === 'downloading' ? `${updateProgressPct}%` : '检查更新'}
+                  </button>
+                {/if}
+                <button class="ghost-btn" onclick={handleOpenReleasePage} title="在浏览器打开 GitHub Releases 页面">
+                  Release
+                </button>
+              </div>
+            </div>
+
+            {#if updateInfo && (updateInfo.status === 'downloading' || updateInfo.status === 'ready' || updateInfo.status === 'installing')}
+              <div class="upd-progress-track">
+                <div
+                  class="upd-progress-bar"
+                  class:indeterminate={updateInfo.status === 'downloading' && !updateInfo.totalBytes}
+                  style="width: {updateInfo.totalBytes || updateInfo.status !== 'downloading' ? updateProgressPct : 45}%;"
+                ></div>
+              </div>
+            {/if}
+
+            {#if updateHasNew && updateInfo?.releaseNotes}
+              <div class="upd-notes">{updateInfo.releaseNotes}</div>
+            {/if}
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">启动时静默检查更新</div>
+              <div class="row-desc">打开软件 6 秒后静默检查一次新版本，检查完零后台内存占用</div>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={draft.autoCheckUpdates}
+                onchange={(e) => patchConfig({ autoCheckUpdates: e.currentTarget.checked })}
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">发现新版本时后台自动下载</div>
+              <div class="row-desc">开启后检测到新版即自动下载并校验签名，点击按钮即可秒级安装重启</div>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={draft.autoDownloadUpdates}
+                onchange={(e) => patchConfig({ autoDownloadUpdates: e.currentTarget.checked })}
               />
               <span class="track"></span>
             </label>
@@ -1084,5 +1252,90 @@
   .toast {
     color: var(--tint);
     font-weight: 550;
+  }
+
+  .ver-pill {
+    font-size: 10px;
+    font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+    color: rgba(203, 213, 225, 0.55);
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .upd-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ver-tag {
+    font-size: 10px;
+    font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.07);
+    color: rgba(226, 232, 240, 0.8);
+    font-weight: 500;
+  }
+
+  .ver-tag.new {
+    background: rgba(34, 197, 94, 0.18);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+  }
+
+  .upd-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .upd-btn {
+    padding: 5px 10px;
+    font-size: 11px;
+  }
+
+  .upd-progress-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+
+  .upd-progress-bar {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--tint);
+    transition: width 120ms linear;
+  }
+
+  .upd-progress-bar.indeterminate {
+    animation: upd-pulse 1.2s ease-in-out infinite;
+  }
+
+  .upd-notes {
+    max-height: 76px;
+    overflow-y: auto;
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: rgba(203, 213, 225, 0.78);
+    white-space: pre-wrap;
+  }
+
+  @keyframes upd-pulse {
+    0%,
+    100% {
+      opacity: 0.55;
+    }
+    50% {
+      opacity: 1;
+    }
   }
 </style>

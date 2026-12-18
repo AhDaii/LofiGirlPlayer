@@ -20,7 +20,15 @@ pub fn setup_tray(
     on_left_click: impl Fn(&AppHandle) + Send + Sync + 'static,
 ) -> Result<TrayIcon<Wry>, String> {
     let icon = Image::from_bytes(TRAY_ICON_PNG).map_err(|e| format!("加载托盘图标失败: {e}"))?;
-    let menu = build_tray_menu(app, channels, current_id, status, window_visible, mini_mode)?;
+    let menu = build_tray_menu(
+        app,
+        channels,
+        current_id,
+        status,
+        window_visible,
+        mini_mode,
+        None,
+    )?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
@@ -51,6 +59,7 @@ pub fn refresh_tray(
     status: &PlaybackStatus,
     window_visible: bool,
     mini_mode: bool,
+    available_update: Option<&str>,
 ) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -71,8 +80,15 @@ pub fn refresh_tray(
 
     let _ = tray.set_tooltip(Some(format!("Lofi Girl — {current_title} ({status_label})")));
 
-    if let Ok(menu) = build_tray_menu(app, channels, current_id, status, window_visible, mini_mode)
-    {
+    if let Ok(menu) = build_tray_menu(
+        app,
+        channels,
+        current_id,
+        status,
+        window_visible,
+        mini_mode,
+        available_update,
+    ) {
         let _ = tray.set_menu(Some(menu));
     }
 }
@@ -84,6 +100,7 @@ fn build_tray_menu(
     status: &PlaybackStatus,
     window_visible: bool,
     mini_mode: bool,
+    available_update: Option<&str>,
 ) -> Result<Menu<Wry>, String> {
     let current_title = current_id
         .and_then(|id| channels.iter().find(|c| c.id == id))
@@ -142,7 +159,7 @@ fn build_tray_menu(
     let quit_item = MenuItem::with_id(app, "quit", "退出 Lofi Girl Player", true, None::<&str>)
         .map_err(|e| e.to_string())?;
 
-    MenuBuilder::new(app)
+    let mut builder = MenuBuilder::new(app)
         .item(&header_item)
         .item(&PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?)
         .item(&play_item)
@@ -152,7 +169,21 @@ fn build_tray_menu(
         .item(&ch_submenu)
         .item(&PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?)
         .item(&show_item)
-        .item(&mode_item)
+        .item(&mode_item);
+
+    if let Some(ver) = available_update {
+        let update_item = MenuItem::with_id(
+            app,
+            "update_now",
+            format!("✨ 发现新版本 v{ver}..."),
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        builder = builder.item(&update_item);
+    }
+
+    builder
         .item(&settings_item)
         .item(&PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?)
         .item(&quit_item)

@@ -73,6 +73,8 @@ fn test_config_roundtrip_and_ytdlp_proxy() {
     let mut cfg = AppConfig::default();
     cfg.volume = 0.45;
     cfg.auto_play_on_start = true;
+    cfg.auto_check_updates = true;
+    cfg.auto_download_updates = true;
     cfg.proxy_mode = ProxyMode::None;
     assert!(matches!(cfg.ytdlp_proxy(), YtdlpProxy::Disable));
 
@@ -80,6 +82,8 @@ fn test_config_roundtrip_and_ytdlp_proxy() {
     let loaded = AppConfig::load(&path);
     assert!((loaded.volume - 0.45).abs() < 1e-4);
     assert!(loaded.auto_play_on_start);
+    assert!(loaded.auto_check_updates);
+    assert!(loaded.auto_download_updates);
     assert_eq!(loaded.proxy_mode, ProxyMode::None);
 
     let _ = std::fs::remove_file(&path);

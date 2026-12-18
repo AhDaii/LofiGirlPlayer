@@ -51,6 +51,30 @@ export interface AppConfig {
   proxyUrl: string;
   ytdlpPath: string;
   customChannels: CustomChannelConfig[];
+  autoCheckUpdates: boolean;
+  autoDownloadUpdates: boolean;
+}
+
+export type UpdateStateKind =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  | 'error';
+
+export interface UpdateInfo {
+  currentVersion: string;
+  status: UpdateStateKind;
+  latestVersion: string | null;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  error: string | null;
+  checkedAt: number | null;
 }
 
 export interface StreamDiagnostics {
