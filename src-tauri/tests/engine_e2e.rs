@@ -115,6 +115,28 @@ async fn test_resolver_cache_generation_invalidation() {
     assert!(cache.get_fresh("ch1").await.is_none());
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn test_windows_smtc_media_controls_start_and_update() {
+    use lofi_girl_player_lib::system::media_controls::{MediaCommand, MediaControlsController};
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<MediaCommand>();
+    let Some(mc) = MediaControlsController::start(tx) else {
+        if std::env::var("CI").is_ok() {
+            return; // Headless Windows Server CI runner may not run desktop SMTC service
+        }
+        panic!("Windows SMTC MediaControlsController must initialize with COM STA + top-level HWND");
+    };
+    mc.update_metadata(
+        "lofi hip hop radio".to_string(),
+        "beats to relax/study to".to_string(),
+        None,
+    );
+    mc.update_playback(true, false);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    mc.update_playback(false, false);
+    drop(mc);
+}
+
 #[test]
 fn test_cubic_resampler_44100_to_48000() {
     let mut resampler = CubicResampler::new(44_100, 48_000, 2);

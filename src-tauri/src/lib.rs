@@ -1021,6 +1021,18 @@ pub fn run() {
             // 3. Start system media controls (Win SMTC / macOS Now Playing / Linux MPRIS)
             let (mc_tx, mut mc_rx) = tokio::sync::mpsc::unbounded_channel::<MediaCommand>();
             if let Some(mc) = MediaControlsController::start(mc_tx) {
+                if let Some(ch) = initial_id
+                    .as_deref()
+                    .and_then(|id| initial_channels.iter().find(|c| c.id == id))
+                    .or_else(|| initial_channels.first())
+                {
+                    mc.update_metadata(
+                        ch.title.clone(),
+                        ch.subtitle.clone(),
+                        ch.thumbnail_url.clone(),
+                    );
+                    mc.update_playback(false, false);
+                }
                 if let Ok(mut guard) = controller.media_controls.lock() {
                     *guard = Some(mc);
                 }
