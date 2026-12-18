@@ -18,15 +18,17 @@
   const DRAWER_MAX_LIST_HEIGHT = 206; // ~6.2 visible rows + sleek scrollbar when channels > 6
   const DRAWER_VPAD = 10;
   const ERROR_BAR_HEIGHT = 24;
-  const CLOSE_ANIM_MS = 240;
+  const CLOSE_ANIM_MS = 215;
 
   let snapshot = $state<PlayerSnapshot | null>(null);
   let lastSnapshotVersion = 0;
 
   // Single tokenized transition controller owning all drawer animations & OS window resizes
+  let drawerTargetOpen = $state(false);
   let drawerMounted = $state(false);
   let drawerExpanded = $state(false);
   let drawerUpward = $state(false);
+  let windowExpanded = false;
   let isTransitioning = false;
   let transitionToken = 0;
   let closeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -113,9 +115,20 @@
   function scrollActiveIntoView() {
     if (!drawerListEl) return;
     const activeRow = drawerListEl.querySelector('.d-row.active') as HTMLElement | null;
-    if (activeRow) {
-      activeRow.scrollIntoView({ block: 'nearest', behavior: 'instant' });
-    }
+    if (!activeRow) return;
+    // Scroll ONLY drawerListEl directly (never Element.scrollIntoView, which can scroll outer viewport!)
+    const targetTop =
+      activeRow.offsetTop - Math.max(0, (drawerListEl.clientHeight - activeRow.offsetHeight) / 2);
+    drawerListEl.scrollTop = Math.max(0, targetTop);
+  }
+
+  function nextFrame(): Promise<void> {
+    return new Promise((resolve) => {
+      raf1 = requestAnimationFrame(() => {
+        raf1 = null;
+        resolve();
+      });
+    });
   }
 
   function cancelPendingMotion() {
@@ -136,8 +149,9 @@
   async function openDrawer() {
     const token = ++transitionToken;
     cancelPendingMotion();
+    drawerTargetOpen = true;
 
-    // If interrupting an in-progress close, simply re-expand cleanly in place
+    // If interrupting an in-progress close (or already expanded window), re-expand cleanly in place
     if (drawerMounted) {
       isTransitioning = false;
       drawerExpanded = true;
@@ -149,61 +163,95 @@
     }
 
     isTransitioning = true;
-    const { extraHeight } = computeWindowDimensions(true);
-    let upward = false;
-    try {
-      upward = await invoke<boolean>('check_drawer_upward', { extraHeight });
-    } catch {
-      upward = false;
+    if (!windowExpanded) {
+      const { extraHeight } = computeWindowDimensions(true);
+      let upward = false;
+      try {
+        upward = await invoke<boolean>('check_drawer_upward', { extraHeight });
+      } catch {
+        upward = false;
+      }
+      if (token !== transitionToken) return;
+
+      // 1. Apply bottom-anchoring BEFORE resizing so the card NEVER teleports to top edge!
+      drawerUpward = upward;
+      await tick();
+      if (token !== transitionToken) return;
+
+      // 2. Atomically expand transparent OS window (anchored so pill/card stays pixel-frozen!)
+      await applyWindowSize(true, upward);
+      if (token !== transitionToken) return;
+      windowExpanded = true;
+
+      // 3. Let WebView2 commit the resized transparent surface before mounting & animating
+      await nextFrame();
+      if (token !== transitionToken) return;
     }
-    if (token !== transitionToken) return;
 
-    drawerUpward = upward;
-    // 1. Invisibly expand transparent OS window (anchored so pill/card stays frozen under cursor!)
-    await applyWindowSize(true, upward);
-    if (token !== transitionToken) return;
-
-    // 2. Mount drawer in collapsed 0px state
+    // 4. Mount drawer collapsed (0fr, opacity 0), position list scroll cleanly, then glide open
     drawerMounted = true;
     drawerExpanded = false;
     await tick();
     if (token !== transitionToken) return;
+    scrollActiveIntoView();
+    updateScrollMasks();
 
-    // 3. Kick off GPU-composited spring unfold on next paint frames
-    raf1 = requestAnimationFrame(() => {
-      raf1 = null;
+    raf2 = requestAnimationFrame(() => {
+      raf2 = null;
       if (token !== transitionToken) return;
-      raf2 = requestAnimationFrame(() => {
-        raf2 = null;
-        if (token !== transitionToken) return;
-        drawerExpanded = true;
-        isTransitioning = false;
-        scrollActiveIntoView();
-        updateScrollMasks();
-      });
+      drawerExpanded = true;
+      isTransitioning = false;
+      updateScrollMasks();
     });
   }
 
   function closeDrawer() {
     const token = ++transitionToken;
     cancelPendingMotion();
+    drawerTargetOpen = false;
+    const wasUpward = drawerUpward;
+
+    // If cancelled before drawer even mounted (during initial resize frame), shrink cleanly right away
     if (!drawerMounted) {
-      isTransitioning = false;
+      if (windowExpanded) {
+        isTransitioning = true;
+        (async () => {
+          await applyWindowSize(false, wasUpward);
+          if (token !== transitionToken) return;
+          windowExpanded = false;
+          await nextFrame();
+          if (token !== transitionToken) return;
+          drawerUpward = false;
+          isTransitioning = false;
+        })();
+      } else {
+        drawerUpward = false;
+        isTransitioning = false;
+      }
       return;
     }
 
     isTransitioning = true;
     drawerExpanded = false;
-    const wasUpward = drawerUpward;
 
     closeTimer = setTimeout(async () => {
       closeTimer = null;
       if (token !== transitionToken) return;
+
+      // 1. Unmount collapsed 0px drawer WHILE keeping drawerUpward=true so card stays pinned at bottom!
       drawerMounted = false;
       await tick();
       if (token !== transitionToken) return;
-      // Shrink invisible transparent OS window back while keeping pill/card pixel-anchored
-      await applyWindowSize(false, wasUpward);
+
+      // 2. Atomically shrink transparent OS window back to collapsed bounds (bottom anchored if upward)
+      if (windowExpanded) {
+        await applyWindowSize(false, wasUpward);
+        if (token !== transitionToken) return;
+        windowExpanded = false;
+      }
+
+      // 3. Reset upward anchor ONLY AFTER the shrunk window frame is committed!
+      await nextFrame();
       if (token !== transitionToken) return;
       drawerUpward = false;
       isTransitioning = false;
@@ -211,7 +259,7 @@
   }
 
   function toggleDrawer() {
-    if (drawerExpanded) {
+    if (drawerTargetOpen) {
       closeDrawer();
     } else {
       openDrawer();
@@ -270,6 +318,8 @@
     ++transitionToken;
     cancelPendingMotion();
     isTransitioning = false;
+    drawerTargetOpen = false;
+    windowExpanded = false;
     drawerExpanded = false;
     drawerMounted = false;
     drawerUpward = false;
@@ -328,8 +378,8 @@
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, input, .drawer-list')) return;
     try {
+      // Edge snapping & position persistence are handled natively in Rust on drag completion (`WindowEvent::Moved`)
       await getCurrentWindow().startDragging();
-      await invoke('finish_window_drag');
     } catch {
       // Drag cancelled or unsupported
     }
@@ -423,14 +473,14 @@
   class="viewport"
   class:paused={!isPlaying}
   class:buffering={isBuffering}
-  class:anchor-bottom={drawerMounted && drawerUpward}
+  class:anchor-bottom={drawerUpward}
   style="--tint: {tint}; --tint-soft: {tintSoft}; --tint-ring: {tintRing}; --drawer-h: {drawerTargetHeight}px; opacity: {opacity};"
 >
   {#if isMini}
     <!-- MINI CAPSULE: Always stays a pure 224x40 pill; floating channel list extends directly below (or above near bottom edge) -->
     <div
       class="mini-stack mode-enter"
-      class:upward={drawerMounted && drawerUpward}
+      class:upward={drawerUpward}
       role="region"
       aria-label="Lofi Girl Mini Player"
     >
@@ -506,8 +556,10 @@
           class:open={drawerExpanded}
           class:upward={drawerUpward}
         >
-          <div class="mini-popover-card">
-            {@render channelDrawerContent(true)}
+          <div class="mini-popover-slot">
+            <div class="mini-popover-card">
+              {@render channelDrawerContent(true)}
+            </div>
           </div>
         </div>
       {/if}
@@ -516,7 +568,7 @@
     <!-- VARIANT A3 ULTRA-COMPACT FULL-HEIGHT ART CARD (308x68px) with silky spring unfold drawer -->
     <div
       class="glass-shell a3-card mode-enter"
-      class:upward={drawerMounted && drawerUpward}
+      class:upward={drawerUpward}
       onpointerdown={handleStartDrag}
       role="region"
       aria-label="Lofi Girl Floating Player"
@@ -1091,30 +1143,31 @@
     transform: scale(1.22);
   }
 
-  /* Smooth GPU-composited drawer unfold/collapse inside A3 Card */
+  /* Smooth GPU-composited grid drawer unfold/collapse inside A3 Card (zero jump/flicker) */
   .card-drawer-wrap {
-    max-height: 0;
+    display: grid;
+    grid-template-rows: 0fr;
     opacity: 0;
-    overflow: hidden;
-    transform: translateY(-6px);
+    transform: translateY(-5px);
     transition:
-      max-height 230ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 180ms ease-out,
-      transform 230ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: max-height, opacity, transform;
+      grid-template-rows 205ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 170ms ease-out,
+      transform 205ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .card-drawer-wrap.upward {
-    transform: translateY(6px);
+    transform: translateY(5px);
   }
 
   .card-drawer-wrap.open {
-    max-height: var(--drawer-h, 244px);
+    grid-template-rows: 1fr;
     opacity: 1;
     transform: translateY(0);
   }
 
   .card-drawer-inner {
+    min-height: 0;
+    overflow: hidden;
     border-top: 1px solid rgba(255, 255, 255, 0.08);
     background: rgba(9, 11, 17, 0.62);
     display: flex;
@@ -1251,36 +1304,38 @@
 
   /* Smoothly extending floating channel list directly beneath (or above) the intact Mini Capsule */
   .mini-popover-wrap {
-    max-height: 0;
+    display: grid;
+    grid-template-rows: 0fr;
     opacity: 0;
-    overflow: hidden;
-    margin-top: 0;
-    margin-bottom: 0;
-    transform: translateY(-7px) scale(0.975);
+    transform: translateY(-6px) scale(0.98);
     transform-origin: top center;
     transition:
-      max-height 230ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 180ms ease-out,
-      transform 230ms cubic-bezier(0.22, 1, 0.36, 1),
-      margin 230ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: max-height, opacity, transform;
+      grid-template-rows 205ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 170ms ease-out,
+      transform 205ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .mini-popover-wrap.upward {
-    transform: translateY(7px) scale(0.975);
+    transform: translateY(6px) scale(0.98);
     transform-origin: bottom center;
   }
 
   .mini-popover-wrap.open {
-    max-height: var(--drawer-h, 244px);
+    grid-template-rows: 1fr;
     opacity: 1;
-    margin-top: 6px;
     transform: translateY(0) scale(1);
   }
 
-  .mini-popover-wrap.upward.open {
-    margin-top: 0;
-    margin-bottom: 6px;
+  /* Gap sits INSIDE the 0fr->1fr grid track so collapsed height is strictly 0px with zero margin jump */
+  .mini-popover-slot {
+    min-height: 0;
+    overflow: hidden;
+    padding-top: 6px;
+  }
+
+  .mini-popover-wrap.upward .mini-popover-slot {
+    padding-top: 0;
+    padding-bottom: 6px;
   }
 
   .mini-popover-card {

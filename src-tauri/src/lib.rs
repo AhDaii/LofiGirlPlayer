@@ -11,8 +11,8 @@ use crate::system::media_controls::{MediaCommand, MediaControlsController};
 use crate::system::tray::{refresh_tray, setup_tray};
 use crate::system::window_manager::{
     close_settings_window, collapsed_size, create_or_show_main_window, hide_main_window,
-    is_main_window_visible, open_settings_window, resize_main_window, should_open_drawer_upward,
-    snap_and_get_position,
+    is_left_mouse_button_down, is_main_window_visible, is_programmatic_move_active,
+    open_settings_window, resize_main_window, should_open_drawer_upward, snap_and_get_position,
 };
 use crate::youtube::discovery::fetch_lofigirl_live_channels;
 use crate::youtube::{builtin_fallback_channels, channel_from_custom, Channel};
@@ -85,6 +85,7 @@ pub struct AppController {
     pub audio: AudioEngine,
     pub media_controls: Mutex<Option<MediaControlsController>>,
     state_version: AtomicU64,
+    drag_move_seq: AtomicU64,
     user_interacted: AtomicBool,
     last_tray_key: Mutex<Option<TraySyncKey>>,
     last_media_key: Mutex<Option<MediaSyncKey>>,
@@ -124,6 +125,7 @@ impl AppController {
             audio,
             media_controls: Mutex::new(None),
             state_version: AtomicU64::new(1),
+            drag_move_seq: AtomicU64::new(0),
             user_interacted: AtomicBool::new(false),
             last_tray_key: Mutex::new(None),
             last_media_key: Mutex::new(None),
@@ -637,8 +639,11 @@ async fn finish_window_drag(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<(), String> {
-    let snap = ctrl.config.read().await.edge_snap;
-    if let Some(pos) = snap_and_get_position(&app, snap) {
+    let (snap, mini_mode) = {
+        let cfg = ctrl.config.read().await;
+        (cfg.edge_snap, cfg.mini_mode)
+    };
+    if let Some(pos) = snap_and_get_position(&app, snap, mini_mode) {
         ctrl.config.write().await.window_position = Some(pos);
         ctrl.save_config_snapshot().await;
     }
@@ -1001,9 +1006,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Keep app running silently in tray if main window is closed
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                // Keep app running silently in tray if main window is closed
+                tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let app = window.app_handle().clone();
                     if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
@@ -1021,6 +1029,43 @@ pub fn run() {
                         });
                     }
                 }
+                // Detect real user drag completion reliably on Windows/macOS/Linux
+                // (`startDragging()` resolves when drag starts, not when the user releases the mouse!)
+                tauri::WindowEvent::Moved(_) => {
+                    if is_programmatic_move_active() {
+                        return;
+                    }
+                    let app = window.app_handle().clone();
+                    if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
+                        let ctrl = ctrl.inner().clone();
+                        let seq = ctrl.drag_move_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        tauri::async_runtime::spawn(async move {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_millis(85)).await;
+                                if ctrl.drag_move_seq.load(Ordering::Acquire) != seq {
+                                    return;
+                                }
+                                if !is_left_mouse_button_down() {
+                                    break;
+                                }
+                            }
+                            if ctrl.drag_move_seq.load(Ordering::Acquire) != seq
+                                || is_programmatic_move_active()
+                            {
+                                return;
+                            }
+                            let (snap, mini_mode) = {
+                                let cfg = ctrl.config.read().await;
+                                (cfg.edge_snap, cfg.mini_mode)
+                            };
+                            if let Some(pos) = snap_and_get_position(&app, snap, mini_mode) {
+                                ctrl.config.write().await.window_position = Some(pos);
+                                ctrl.save_config_snapshot().await;
+                            }
+                        });
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
