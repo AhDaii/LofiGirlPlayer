@@ -231,7 +231,13 @@
   });
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && handleClose()} />
+<svelte:window
+  onkeydown={(e) => e.key === 'Escape' && handleClose()}
+  oncontextmenu={(e) => {
+    const t = e.target as HTMLElement | null;
+    if (!t?.closest('input, textarea')) e.preventDefault();
+  }}
+/>
 
 <div class="settings-viewport">
 <div
