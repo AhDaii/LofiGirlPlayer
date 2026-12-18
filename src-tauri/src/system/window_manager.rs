@@ -1,46 +1,42 @@
 use crate::config::{AppConfig, WindowPosition};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::window::Color;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
-/// Transparent outer margin around the floating card so subtle shadows never clip.
+/// Transparent outer margin around floating windows so soft shadows never clip.
 pub const WINDOW_PAD: f64 = 6.0;
 pub const CARD_WIDTH: f64 = 308.0;
 pub const CARD_HEIGHT: f64 = 68.0;
 pub const CAPSULE_WIDTH: f64 = 224.0;
 pub const CAPSULE_HEIGHT: f64 = 40.0;
 
-/// Fixed canvas heights on Windows so opening/closing the channel drawer NEVER triggers `WM_SIZE`
-/// or WebView2 DXGI swapchain reallocation (zero blank-frame flicker!).
-/// Includes: card + optional 24px error bar + 244px max drawer + 12px outer pad.
-pub const CARD_CANVAS_HEIGHT: f64 = 348.0;
-/// Includes: 40px capsule + 6px gap + 244px max drawer + 12px outer pad.
-pub const CAPSULE_CANVAS_HEIGHT: f64 = 302.0;
+/// Visual gap (logical px) between the floating player card/capsule and the channel popover.
+const DRAWER_VISUAL_GAP: f64 = 4.0;
+
+/// Destroy hidden channel drawer WebView after 45s idle to reclaim renderer memory automatically.
+const DRAWER_IDLE_DESTROY_SECS: u64 = 45;
 
 /// Timestamp (in epoch ms) until which `WindowEvent::Moved` events should be treated as
 /// programmatic (resize / snap / initial placement) rather than user drags.
 static PROGRAMMATIC_MOVE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Tracks whether the visual player card sits at the bottom of the fixed canvas (`true` -> drawer unfolds upward)
-/// or at the top of the fixed canvas (`false` -> drawer unfolds downward).
-static ANCHOR_BOTTOM: AtomicBool = AtomicBool::new(true);
-
-/// Tracks whether the channel drawer is currently open (unclipped).
 static DRAWER_OPEN: AtomicBool = AtomicBool::new(false);
-
-/// Tracks current collapsed visual card height (logical px, including 2*WINDOW_PAD and optional error bar).
-static COLLAPSED_HEIGHT_BITS: AtomicU64 = AtomicU64::new(0);
+static DRAWER_UPWARD: AtomicBool = AtomicBool::new(false);
+static DRAWER_MINI: AtomicBool = AtomicBool::new(false);
+static DRAWER_READY: AtomicBool = AtomicBool::new(false);
+static DRAWER_IDLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WindowAnchorState {
-    pub fixed_canvas: bool,
-    pub anchor_bottom: bool,
+pub struct DrawerStatePayload {
+    pub open: bool,
+    pub upward: bool,
+    pub mini_mode: bool,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -59,26 +55,20 @@ pub fn is_programmatic_move_active() -> bool {
     now_epoch_ms() < PROGRAMMATIC_MOVE_UNTIL_MS.load(Ordering::Acquire)
 }
 
-pub fn current_anchor_state() -> WindowAnchorState {
-    WindowAnchorState {
-        fixed_canvas: cfg!(target_os = "windows"),
-        anchor_bottom: ANCHOR_BOTTOM.load(Ordering::Acquire),
+pub fn is_drawer_open() -> bool {
+    DRAWER_OPEN.load(Ordering::Acquire)
+}
+
+pub fn current_drawer_state() -> DrawerStatePayload {
+    DrawerStatePayload {
+        open: DRAWER_OPEN.load(Ordering::Acquire),
+        upward: DRAWER_UPWARD.load(Ordering::Acquire),
+        mini_mode: DRAWER_MINI.load(Ordering::Acquire),
     }
 }
 
-pub fn set_collapsed_logical_height(h: f64) {
-    COLLAPSED_HEIGHT_BITS.store(h.to_bits(), Ordering::Release);
-}
-
-fn current_collapsed_logical_height(mini_mode: bool) -> f64 {
-    let bits = COLLAPSED_HEIGHT_BITS.load(Ordering::Acquire);
-    if bits != 0 {
-        let v = f64::from_bits(bits);
-        if v >= 40.0 && v <= 140.0 {
-            return v;
-        }
-    }
-    collapsed_size(mini_mode).1
+fn emit_drawer_state(app: &AppHandle) {
+    let _ = app.emit("drawer-state", current_drawer_state());
 }
 
 /// On Windows, check whether the primary mouse button is currently pressed (user still dragging).
@@ -93,92 +83,11 @@ pub fn is_left_mouse_button_down() -> bool {
     false
 }
 
-pub fn collapsed_size(mini_mode: bool) -> (f64, f64) {
+pub fn player_window_size(mini_mode: bool) -> (f64, f64) {
     if mini_mode {
         (CAPSULE_WIDTH + WINDOW_PAD * 2.0, CAPSULE_HEIGHT + WINDOW_PAD * 2.0)
     } else {
         (CARD_WIDTH + WINDOW_PAD * 2.0, CARD_HEIGHT + WINDOW_PAD * 2.0)
-    }
-}
-
-pub fn canvas_size(mini_mode: bool) -> (f64, f64) {
-    #[cfg(target_os = "windows")]
-    {
-        if mini_mode {
-            (CAPSULE_WIDTH + WINDOW_PAD * 2.0, CAPSULE_CANVAS_HEIGHT)
-        } else {
-            (CARD_WIDTH + WINDOW_PAD * 2.0, CARD_CANVAS_HEIGHT)
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        collapsed_size(mini_mode)
-    }
-}
-
-/// Apply or clear Win32 `SetWindowRgn` on the fixed-canvas floating window.
-/// When `drawer_open == false`, clips hit-testing & presentation strictly to the collapsed card rect
-/// so every transparent pixel outside the card is 100% OS-level click-through with ZERO `WM_SIZE`!
-#[cfg(target_os = "windows")]
-pub fn apply_windows_region(win: &WebviewWindow, drawer_open: bool, mini_mode: bool) {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
-
-    let Ok(hwnd) = win.hwnd() else {
-        return;
-    };
-
-    if drawer_open {
-        unsafe {
-            // Unclip to full pre-allocated fixed canvas — instant (<0.05ms), zero swapchain rebuild!
-            let _ = SetWindowRgn(hwnd.0, null_mut(), 1);
-        }
-        return;
-    }
-
-    let Ok(size) = win.outer_size() else {
-        return;
-    };
-    let scale = win.scale_factor().unwrap_or(1.0);
-    let w_px = size.width as i32;
-    let h_px = size.height as i32;
-    let card_h_px = (current_collapsed_logical_height(mini_mode) * scale)
-        .ceil()
-        .clamp(40.0, h_px as f64) as i32;
-
-    let (top, bottom) = if ANCHOR_BOTTOM.load(Ordering::Acquire) {
-        ((h_px - card_h_px).max(0), h_px)
-    } else {
-        (0, card_h_px.min(h_px))
-    };
-
-    unsafe {
-        let rgn = CreateRectRgn(0, top, w_px, bottom);
-        if !rgn.is_null() {
-            // Note: on success Windows takes ownership of `rgn`; only delete on failure!
-            if SetWindowRgn(hwnd.0, rgn, 1) == 0 {
-                DeleteObject(rgn);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn apply_windows_region(_win: &WebviewWindow, _drawer_open: bool, _mini_mode: bool) {}
-
-/// Update drawer clip state on Windows (zero resize, zero flicker!).
-pub fn set_drawer_open_region(
-    app: &AppHandle,
-    open: bool,
-    collapsed_logical_h: Option<f64>,
-    mini_mode: bool,
-) {
-    DRAWER_OPEN.store(open, Ordering::Release);
-    if let Some(h) = collapsed_logical_h {
-        set_collapsed_logical_height(h);
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        apply_windows_region(&win, open, mini_mode);
     }
 }
 
@@ -193,14 +102,14 @@ pub fn create_or_show_main_window(app: &AppHandle, config: &AppConfig) -> Result
 
     mark_programmatic_move(600);
     DRAWER_OPEN.store(false, Ordering::Release);
-    let (collapsed_w, collapsed_h) = collapsed_size(config.mini_mode);
-    set_collapsed_logical_height(collapsed_h);
-    let (win_w, win_h) = canvas_size(config.mini_mode);
+    let (win_w, win_h) = player_window_size(config.mini_mode);
 
     let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Lofi Girl Player")
         .inner_size(win_w, win_h)
         .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
         .decorations(false)
         .transparent(true)
         .background_color(Color(0, 0, 0, 0))
@@ -211,26 +120,24 @@ pub fn create_or_show_main_window(app: &AppHandle, config: &AppConfig) -> Result
         .build()
         .map_err(|e| format!("创建悬浮窗失败: {e}"))?;
 
-    if let Some(saved_card_pos) = &config.window_position {
-        place_at_saved_card_position(&win, saved_card_pos, collapsed_w, collapsed_h, win_h);
+    if let Some(saved_pos) = &config.window_position {
+        place_at_saved_position(&win, saved_pos, win_w, win_h);
     } else {
-        place_default_bottom_right(&win, collapsed_h, win_h);
+        place_default_bottom_right(&win, win_w, win_h);
     }
 
-    // Clip to collapsed card BEFORE showing; App.svelte calls show() once anchor & state hydrate (zero flash!)
-    apply_windows_region(&win, false, config.mini_mode);
     Ok(())
 }
 
-/// Hide the floating player window, optionally destroying its WebView to free ~80-150MB RAM.
-/// Returns the collapsed visual card's top-left logical position.
+/// Hide the floating player window (and destroy any drawer WebView to guarantee 0-WebView tray mode).
 pub fn hide_main_window(
     app: &AppHandle,
     destroy_webview: bool,
-    mini_mode: bool,
 ) -> Option<WindowPosition> {
+    destroy_drawer_window(app);
+
     let win = app.get_webview_window("main")?;
-    let saved_pos = read_visual_card_logical_position(&win, mini_mode);
+    let saved_pos = read_logical_position(&win);
 
     if destroy_webview {
         let _ = win.destroy();
@@ -247,147 +154,68 @@ pub fn is_main_window_visible(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// Determine whether expanding a drawer of `extra_logical_height` should open upward.
-pub fn should_open_drawer_upward(app: &AppHandle, extra_logical_height: f64) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = (app, extra_logical_height);
-        return ANCHOR_BOTTOM.load(Ordering::Acquire);
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let Some(win) = app.get_webview_window("main") else {
-            return false;
-        };
-        let (Ok(pos), Ok(size), Ok(Some(monitor))) =
-            (win.outer_position(), win.outer_size(), win.current_monitor())
-        else {
-            return false;
-        };
-        let scale = win.scale_factor().unwrap_or(1.0);
-        let area = monitor.work_area();
-        let area_top = area.position.y;
-        let area_bottom = area_top + area.size.height as i32;
-        let extra_px = (extra_logical_height * scale).round() as i32;
-
-        let space_below = area_bottom - (pos.y + size.height as i32);
-        let space_above = pos.y - area_top;
-
-        space_below < extra_px && space_above > space_below
-    }
-}
-
-/// Resize floating window when switching Mini Capsule <-> Full Card mode (or on non-Windows drawer toggle).
+/// Resize floating player window ONLY when switching Mini Capsule <-> Full Card mode.
+/// Never called when opening/closing the channel list, guaranteeing zero flicker on `main`!
 pub fn switch_mode_window_size(app: &AppHandle, mini_mode: bool) -> Result<(), String> {
+    hide_drawer_immediately(app);
+
     let Some(win) = app.get_webview_window("main") else {
         return Ok(());
     };
 
-    DRAWER_OPEN.store(false, Ordering::Release);
-    let (_, new_collapsed_h) = collapsed_size(mini_mode);
-    set_collapsed_logical_height(new_collapsed_h);
-    let (new_w, new_h) = canvas_size(mini_mode);
-
-    let anchor_bottom = ANCHOR_BOTTOM.load(Ordering::Acquire);
-    resize_main_window(app, new_w, new_h, anchor_bottom)?;
-    apply_windows_region(&win, false, mini_mode);
-    Ok(())
-}
-
-/// Dynamically resize floating player window (used on macOS/Linux for drawer, and on Windows only for mode switch).
-pub fn resize_main_window(
-    app: &AppHandle,
-    logical_width: f64,
-    logical_height: f64,
-    anchor_bottom: bool,
-) -> Result<(), String> {
-    let Some(win) = app.get_webview_window("main") else {
-        return Ok(());
-    };
-
-    mark_programmatic_move(300);
+    let (new_w, new_h) = player_window_size(mini_mode);
+    mark_programmatic_move(350);
 
     let scale = win.scale_factor().unwrap_or(1.0);
     let old_pos = win.outer_position().ok();
     let old_size = win.outer_size().ok();
 
-    let new_w_px = (logical_width * scale).round() as i32;
-    let new_h_px = (logical_height * scale).round() as i32;
+    let new_w_px = (new_w * scale).round() as i32;
+    let new_h_px = (new_h * scale).round() as i32;
 
     if let (Some(pos), Some(old_sz), Ok(Some(monitor))) =
         (old_pos, old_size, win.current_monitor())
     {
         let area = monitor.work_area();
-        let area_left = area.position.x;
-        let area_top = area.position.y;
-        let area_right = area_left + area.size.width as i32;
-        let area_bottom = area_top + area.size.height as i32;
+        let pad_px = (WINDOW_PAD * scale).round() as i32;
+        let area_left = area.position.x - pad_px;
+        let area_top = area.position.y - pad_px;
+        let area_right = area.position.x + area.size.width as i32 + pad_px;
+        let area_bottom = area.position.y + area.size.height as i32 + pad_px;
 
-        let mut nx = pos.x;
-        #[allow(unused_mut)]
-        let mut ny = if anchor_bottom {
+        // Keep bottom edge anchored if near bottom half, else keep top edge anchored
+        let near_bottom = (pos.y + old_sz.height as i32 / 2) > (area.position.y + area.size.height as i32 / 2);
+        let near_right = (pos.x + old_sz.width as i32 / 2) > (area.position.x + area.size.width as i32 / 2);
+
+        let mut nx = if near_right {
+            pos.x + (old_sz.width as i32 - new_w_px)
+        } else {
+            pos.x
+        };
+        let mut ny = if near_bottom {
             pos.y + (old_sz.height as i32 - new_h_px)
         } else {
             pos.y
         };
 
-        // Keep visual card inside monitor horizontally; vertically allow off-screen clipped canvas headroom on Windows
-        if nx + new_w_px > area_right {
-            nx = (area_right - new_w_px).max(area_left);
-        }
-        if nx < area_left {
-            nx = area_left;
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            if ny + new_h_px > area_bottom {
-                ny = (area_bottom - new_h_px).max(area_top);
-            }
-            if ny < area_top {
-                ny = area_top;
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (area_top, area_bottom);
-        }
+        nx = nx.clamp(area_left, (area_right - new_w_px).max(area_left));
+        ny = ny.clamp(area_top, (area_bottom - new_h_px).max(area_top));
 
-        if nx == pos.x
-            && ny == pos.y
-            && new_w_px == old_sz.width as i32
-            && new_h_px == old_sz.height as i32
-        {
-            return Ok(());
-        }
-
-        let growing_up = ny < pos.y;
-        if growing_up {
+        win.set_size(LogicalSize::new(new_w, new_h))
+            .map_err(|e| format!("调整窗口尺寸失败: {e}"))?;
+        if nx != pos.x || ny != pos.y {
             let _ = win.set_position(PhysicalPosition::new(nx, ny));
-            win.set_size(LogicalSize::new(logical_width, logical_height))
-                .map_err(|e| format!("调整窗口尺寸失败: {e}"))?;
-        } else {
-            win.set_size(LogicalSize::new(logical_width, logical_height))
-                .map_err(|e| format!("调整窗口尺寸失败: {e}"))?;
-            if nx != pos.x || ny != pos.y {
-                let _ = win.set_position(PhysicalPosition::new(nx, ny));
-            }
         }
         return Ok(());
     }
 
-    win.set_size(LogicalSize::new(logical_width, logical_height))
+    win.set_size(LogicalSize::new(new_w, new_h))
         .map_err(|e| format!("调整窗口尺寸失败: {e}"))
 }
 
-/// Magnetically snap the **visual card** (not the invisible clipped canvas!) to nearby monitor
-/// work-area edges, update top/bottom drawer anchor when crossing monitor halves on Windows,
-/// and return the visual card's collapsed logical coordinates to persist.
-pub fn snap_and_get_position(
-    app: &AppHandle,
-    enable_snap: bool,
-    mini_mode: bool,
-) -> Option<WindowPosition> {
+/// Magnetically snap the floating card/capsule to nearby monitor work-area edges and
+/// return the logical coordinates to persist.
+pub fn snap_and_get_position(app: &AppHandle, enable_snap: bool) -> Option<WindowPosition> {
     let win = app.get_webview_window("main")?;
     let scale = win.scale_factor().unwrap_or(1.0);
     let pos = win.outer_position().ok()?;
@@ -395,21 +223,10 @@ pub fn snap_and_get_position(
 
     let w_px = size.width as i32;
     let h_px = size.height as i32;
-    let card_h_px = (current_collapsed_logical_height(mini_mode) * scale).round() as i32;
     let pad_px = (WINDOW_PAD * scale).round() as i32;
 
-    let is_bottom_anchored = cfg!(target_os = "windows") && ANCHOR_BOTTOM.load(Ordering::Acquire);
-    let card_offset_y = if is_bottom_anchored {
-        (h_px - card_h_px).max(0)
-    } else {
-        0
-    };
-
-    // Current visual card outer box (including WINDOW_PAD on all 4 sides)
-    let mut card_box_x = pos.x;
-    let mut card_box_y = pos.y + card_offset_y;
-
-    let mut desired_anchor_bottom = ANCHOR_BOTTOM.load(Ordering::Acquire);
+    let mut target_x = pos.x;
+    let mut target_y = pos.y;
 
     if let Ok(Some(monitor)) = win.current_monitor() {
         let area = monitor.work_area();
@@ -421,77 +238,278 @@ pub fn snap_and_get_position(
         let area_right = area_left + area.size.width as i32;
         let area_bottom = area_top + area.size.height as i32;
 
-        let vis_left = card_box_x + pad_px;
-        let vis_right = card_box_x + w_px - pad_px;
-        let vis_top = card_box_y + pad_px;
-        let vis_bottom = card_box_y + card_h_px - pad_px;
+        let vis_left = target_x + pad_px;
+        let vis_right = target_x + w_px - pad_px;
+        let vis_top = target_y + pad_px;
+        let vis_bottom = target_y + h_px - pad_px;
 
         if enable_snap {
             if vis_left <= area_left + snap_px {
-                card_box_x = area_left + dock_margin - pad_px;
+                target_x = area_left + dock_margin - pad_px;
             } else if vis_right >= area_right - snap_px {
-                card_box_x = area_right - dock_margin - w_px + pad_px;
+                target_x = area_right - dock_margin - w_px + pad_px;
             }
 
             if vis_top <= area_top + snap_px {
-                card_box_y = area_top + dock_margin - pad_px;
+                target_y = area_top + dock_margin - pad_px;
             } else if vis_bottom >= area_bottom - snap_px {
-                card_box_y = area_bottom - dock_margin - card_h_px + pad_px;
+                target_y = area_bottom - dock_margin - h_px + pad_px;
             }
         }
 
-        // Clamp visual card strictly inside monitor work area so it never gets lost off-screen
+        // Clamp strictly inside monitor work area so card can never be lost off-screen
         let min_x = area_left - pad_px;
         let max_x = (area_right - w_px + pad_px).max(min_x);
         let min_y = area_top - pad_px;
-        let max_y = (area_bottom - card_h_px + pad_px).max(min_y);
-        card_box_x = card_box_x.clamp(min_x, max_x);
-        card_box_y = card_box_y.clamp(min_y, max_y);
-
-        // Decide optimal drawer direction for this visual position (only switch anchor while closed)
-        #[cfg(target_os = "windows")]
-        if !DRAWER_OPEN.load(Ordering::Acquire) {
-            let space_below = area_bottom - (card_box_y + card_h_px);
-            let space_above = card_box_y - area_top;
-            let needed_px = (255.0 * scale).round() as i32;
-            desired_anchor_bottom = space_below < needed_px && space_above > space_below;
-        }
+        let max_y = (area_bottom - h_px + pad_px).max(min_y);
+        target_x = target_x.clamp(min_x, max_x);
+        target_y = target_y.clamp(min_y, max_y);
     }
 
-    let anchor_changed =
-        cfg!(target_os = "windows") && desired_anchor_bottom != ANCHOR_BOTTOM.load(Ordering::Acquire);
-    if anchor_changed {
-        ANCHOR_BOTTOM.store(desired_anchor_bottom, Ordering::Release);
-    }
-
-    let new_card_offset_y = if cfg!(target_os = "windows") && desired_anchor_bottom {
-        (h_px - card_h_px).max(0)
-    } else {
-        0
-    };
-
-    let target_win_x = card_box_x;
-    let target_win_y = card_box_y - new_card_offset_y;
-
-    if target_win_x != pos.x || target_win_y != pos.y || anchor_changed {
-        mark_programmatic_move(320);
-        if anchor_changed {
-            let _ = app.emit("window-anchor-changed", current_anchor_state());
-        }
-        let _ = win.set_position(PhysicalPosition::new(target_win_x, target_win_y));
-        if anchor_changed {
-            apply_windows_region(&win, DRAWER_OPEN.load(Ordering::Acquire), mini_mode);
-        }
+    if target_x != pos.x || target_y != pos.y {
+        mark_programmatic_move(300);
+        let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
     }
 
     Some(WindowPosition {
-        x: (card_box_x as f64 / scale).round() as i32,
-        y: (card_box_y as f64 / scale).round() as i32,
+        x: (target_x as f64 / scale).round() as i32,
+        y: (target_y as f64 / scale).round() as i32,
     })
+}
+
+// =========================================================================
+// DEDICATED ZERO-FLICKER CHANNEL POPOVER WINDOW (`drawer`)
+// Pure DWM transparent frameless window — NEVER calls SetWindowRgn and NEVER resizes `main`!
+// =========================================================================
+
+fn compute_drawer_geometry(
+    main_win: &WebviewWindow,
+    mini_mode: bool,
+    channel_count: usize,
+    has_error: bool,
+) -> Option<(f64, f64, PhysicalPosition<i32>, bool)> {
+    let scale = main_win.scale_factor().unwrap_or(1.0);
+    let main_pos = main_win.outer_position().ok()?;
+    let main_size = main_win.outer_size().ok()?;
+
+    let inner_w = if mini_mode { CAPSULE_WIDTH } else { CARD_WIDTH };
+    let rows = channel_count.clamp(1, 6);
+    let list_pad = if mini_mode { 8.0 } else { 10.0 };
+    let list_h = ((rows as f64) * 31.0 + (rows.saturating_sub(1) as f64) * 2.0 + list_pad).min(206.0);
+    let err_h = if has_error { 24.0 } else { 0.0 };
+    // 28px header + list + optional 24px error bar + 2px top/bottom hairline border
+    let inner_h = 28.0 + list_h + err_h + 2.0;
+
+    let drawer_w = inner_w + WINDOW_PAD * 2.0;
+    let drawer_h = inner_h + WINDOW_PAD * 2.0;
+    let drawer_w_px = (drawer_w * scale).round() as i32;
+    let drawer_h_px = (drawer_h * scale).round() as i32;
+    let pad_px = (WINDOW_PAD * scale).round() as i32;
+    let overlap_px = ((WINDOW_PAD * 2.0 - DRAWER_VISUAL_GAP) * scale).round() as i32;
+
+    let mut upward = false;
+    let mut x = main_pos.x;
+    let mut y = main_pos.y + main_size.height as i32 - overlap_px;
+
+    if let Ok(Some(monitor)) = main_win.current_monitor() {
+        let area = monitor.work_area();
+        let area_left = area.position.x;
+        let area_top = area.position.y;
+        let area_right = area_left + area.size.width as i32;
+        let area_bottom = area_top + area.size.height as i32;
+
+        let space_below = area_bottom - (main_pos.y + main_size.height as i32 - pad_px);
+        let space_above = (main_pos.y + pad_px) - area_top;
+        let needed_px = ((inner_h + DRAWER_VISUAL_GAP + 4.0) * scale).round() as i32;
+
+        upward = space_below < needed_px && space_above > space_below;
+        y = if upward {
+            main_pos.y - drawer_h_px + overlap_px
+        } else {
+            main_pos.y + main_size.height as i32 - overlap_px
+        };
+
+        let min_x = area_left - pad_px;
+        let max_x = (area_right - drawer_w_px + pad_px).max(min_x);
+        let min_y = area_top - pad_px;
+        let max_y = (area_bottom - drawer_h_px + pad_px).max(min_y);
+        x = x.clamp(min_x, max_x);
+        y = y.clamp(min_y, max_y);
+    }
+
+    Some((drawer_w, drawer_h, PhysicalPosition::new(x, y), upward))
+}
+
+pub fn open_drawer_window(
+    app: &AppHandle,
+    config: &AppConfig,
+    channel_count: usize,
+    has_error: bool,
+) -> Result<(), String> {
+    let Some(main_win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let Some((drawer_w, drawer_h, pos, upward)) =
+        compute_drawer_geometry(&main_win, config.mini_mode, channel_count, has_error)
+    else {
+        return Ok(());
+    };
+
+    // Cancel any pending idle destroy timer
+    DRAWER_IDLE_SEQ.fetch_add(1, Ordering::AcqRel);
+    DRAWER_OPEN.store(true, Ordering::Release);
+    DRAWER_UPWARD.store(upward, Ordering::Release);
+    DRAWER_MINI.store(config.mini_mode, Ordering::Release);
+
+    if let Some(drawer) = app.get_webview_window("drawer") {
+        let _ = drawer.set_always_on_top(config.always_on_top);
+        let _ = drawer.set_size(LogicalSize::new(drawer_w, drawer_h));
+        let _ = drawer.set_position(pos);
+        if DRAWER_READY.load(Ordering::Acquire) {
+            let _ = drawer.show();
+            let _ = drawer.set_focus();
+        }
+        emit_drawer_state(app);
+        return Ok(());
+    }
+
+    DRAWER_READY.store(false, Ordering::Release);
+    let drawer = WebviewWindowBuilder::new(app, "drawer", WebviewUrl::App("drawer.html".into()))
+        .title("Lofi Girl Channels")
+        .inner_size(drawer_w, drawer_h)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .decorations(false)
+        .transparent(true)
+        .background_color(Color(0, 0, 0, 0))
+        .shadow(false)
+        .always_on_top(config.always_on_top)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("创建频道列表浮窗失败: {e}"))?;
+
+    let _ = drawer.set_position(pos);
+    emit_drawer_state(app);
+    Ok(())
+}
+
+/// Called by `DrawerApp.svelte` once mounted, hydrated, and scrolled so first reveal has zero flash.
+pub fn mark_drawer_ready(app: &AppHandle) {
+    DRAWER_READY.store(true, Ordering::Release);
+    if DRAWER_OPEN.load(Ordering::Acquire) {
+        if let Some(drawer) = app.get_webview_window("drawer") {
+            let _ = drawer.show();
+            let _ = drawer.set_focus();
+        }
+    }
+}
+
+/// Smoothly trigger glide-out close animation, then hide (with safety fallback).
+pub fn request_close_drawer(app: &AppHandle) {
+    if !DRAWER_OPEN.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    emit_drawer_state(app);
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(190)).await;
+        if !DRAWER_OPEN.load(Ordering::Acquire) {
+            commit_hide_drawer(&app_clone);
+        }
+    });
+}
+
+/// Called by `DrawerApp.svelte` after its 135ms fade-out completes (or by safety fallback).
+pub fn commit_hide_drawer(app: &AppHandle) {
+    if DRAWER_OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(drawer) = app.get_webview_window("drawer") {
+        let _ = drawer.hide();
+    }
+    schedule_drawer_idle_destroy(app);
+}
+
+/// Immediately hide drawer (used when dragging `main` or switching modes).
+pub fn hide_drawer_immediately(app: &AppHandle) {
+    let was_open = DRAWER_OPEN.swap(false, Ordering::AcqRel);
+    if let Some(drawer) = app.get_webview_window("drawer") {
+        let _ = drawer.hide();
+        schedule_drawer_idle_destroy(app);
+    }
+    if was_open {
+        emit_drawer_state(app);
+    }
+}
+
+/// Immediately destroy the drawer WebView to reclaim renderer RAM (e.g. hide-to-tray or idle).
+pub fn destroy_drawer_window(app: &AppHandle) {
+    DRAWER_IDLE_SEQ.fetch_add(1, Ordering::AcqRel);
+    let was_open = DRAWER_OPEN.swap(false, Ordering::AcqRel);
+    DRAWER_READY.store(false, Ordering::Release);
+    if let Some(drawer) = app.get_webview_window("drawer") {
+        let _ = drawer.destroy();
+    }
+    if was_open {
+        emit_drawer_state(app);
+    }
+}
+
+fn schedule_drawer_idle_destroy(app: &AppHandle) {
+    let seq = DRAWER_IDLE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(DRAWER_IDLE_DESTROY_SECS)).await;
+        if DRAWER_IDLE_SEQ.load(Ordering::Acquire) == seq && !DRAWER_OPEN.load(Ordering::Acquire) {
+            DRAWER_READY.store(false, Ordering::Release);
+            if let Some(drawer) = app_clone.get_webview_window("drawer") {
+                let _ = drawer.destroy();
+            }
+        }
+    });
+}
+
+/// Keep drawer height/position synced if channel list count or error strip changes while open.
+pub fn reposition_drawer_if_open(
+    app: &AppHandle,
+    mini_mode: bool,
+    channel_count: usize,
+    has_error: bool,
+) {
+    if !DRAWER_OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    let (Some(main_win), Some(drawer)) = (
+        app.get_webview_window("main"),
+        app.get_webview_window("drawer"),
+    ) else {
+        return;
+    };
+    if let Some((drawer_w, drawer_h, pos, upward)) =
+        compute_drawer_geometry(&main_win, mini_mode, channel_count, has_error)
+    {
+        let prev_upward = DRAWER_UPWARD.swap(upward, Ordering::AcqRel);
+        let _ = drawer.set_size(LogicalSize::new(drawer_w, drawer_h));
+        let _ = drawer.set_position(pos);
+        if prev_upward != upward {
+            emit_drawer_state(app);
+        }
+    }
+}
+
+pub fn sync_drawer_always_on_top(app: &AppHandle, always_on_top: bool) {
+    if let Some(drawer) = app.get_webview_window("drawer") {
+        let _ = drawer.set_always_on_top(always_on_top);
+    }
 }
 
 /// Open the independent lightweight Settings window (destroys its WebView upon close to free memory).
 pub fn open_settings_window(app: &AppHandle) -> Result<(), String> {
+    hide_drawer_immediately(app);
+
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -503,6 +521,8 @@ pub fn open_settings_window(app: &AppHandle) -> Result<(), String> {
         .title("Lofi Girl Player — 设置")
         .inner_size(470.0, 576.0)
         .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
         .decorations(false)
         .transparent(true)
         .background_color(Color(0, 0, 0, 0))
@@ -521,87 +541,50 @@ pub fn close_settings_window(app: &AppHandle) {
     }
 }
 
-fn read_visual_card_logical_position(win: &WebviewWindow, mini_mode: bool) -> Option<WindowPosition> {
+fn read_logical_position(win: &WebviewWindow) -> Option<WindowPosition> {
     let scale = win.scale_factor().unwrap_or(1.0);
     let pos = win.outer_position().ok()?;
-    let size = win.outer_size().ok()?;
-    let card_h_px = (current_collapsed_logical_height(mini_mode) * scale).round() as i32;
-
-    let offset_y = if cfg!(target_os = "windows") && ANCHOR_BOTTOM.load(Ordering::Acquire) {
-        (size.height as i32 - card_h_px).max(0)
-    } else {
-        0
-    };
-
     Some(WindowPosition {
         x: (pos.x as f64 / scale).round() as i32,
-        y: ((pos.y + offset_y) as f64 / scale).round() as i32,
+        y: (pos.y as f64 / scale).round() as i32,
     })
 }
 
-fn place_default_bottom_right(win: &WebviewWindow, collapsed_h: f64, win_h: f64) {
-    ANCHOR_BOTTOM.store(true, Ordering::Release);
+fn place_default_bottom_right(win: &WebviewWindow, win_w: f64, win_h: f64) {
     if let Ok(Some(monitor)) = win.primary_monitor().or_else(|_| win.current_monitor()) {
         let scale = monitor.scale_factor();
         let area = monitor.work_area();
-        if let Ok(size) = win.outer_size() {
-            let margin = (10.0 * scale).round() as i32;
-            let card_h_px = (collapsed_h * scale).round() as i32;
-            let win_h_px = (win_h * scale).round() as i32;
-            let card_x = area.position.x + area.size.width as i32 - size.width as i32 - margin;
-            let card_y = area.position.y + area.size.height as i32 - card_h_px - margin;
-            let offset_y = if cfg!(target_os = "windows") {
-                (win_h_px - card_h_px).max(0)
-            } else {
-                0
-            };
-            mark_programmatic_move(400);
-            let _ = win.set_position(PhysicalPosition::new(
-                card_x.max(area.position.x),
-                card_y - offset_y,
-            ));
-        }
+        let margin = (10.0 * scale).round() as i32;
+        let w_px = (win_w * scale).round() as i32;
+        let h_px = (win_h * scale).round() as i32;
+        let x = area.position.x + area.size.width as i32 - w_px - margin;
+        let y = area.position.y + area.size.height as i32 - h_px - margin;
+        mark_programmatic_move(400);
+        let _ = win.set_position(PhysicalPosition::new(
+            x.max(area.position.x),
+            y.max(area.position.y),
+        ));
     }
 }
 
-fn place_at_saved_card_position(
-    win: &WebviewWindow,
-    saved: &WindowPosition,
-    collapsed_w: f64,
-    collapsed_h: f64,
-    win_h: f64,
-) {
+fn place_at_saved_position(win: &WebviewWindow, saved: &WindowPosition, win_w: f64, win_h: f64) {
     let scale = win.scale_factor().unwrap_or(1.0);
-    let mut card_x = (saved.x as f64 * scale).round() as i32;
-    let mut card_y = (saved.y as f64 * scale).round() as i32;
-    let card_w_px = (collapsed_w * scale).round() as i32;
-    let card_h_px = (collapsed_h * scale).round() as i32;
-    let win_h_px = (win_h * scale).round() as i32;
+    let mut x = (saved.x as f64 * scale).round() as i32;
+    let mut y = (saved.y as f64 * scale).round() as i32;
+    let w_px = (win_w * scale).round() as i32;
+    let h_px = (win_h * scale).round() as i32;
+    let pad_px = (WINDOW_PAD * scale).round() as i32;
 
-    let mut anchor_bottom = true;
     if let Ok(Some(monitor)) = win.primary_monitor().or_else(|_| win.current_monitor()) {
         let area = monitor.work_area();
-        let area_left = area.position.x;
-        let area_top = area.position.y;
-        let area_right = area_left + area.size.width as i32;
-        let area_bottom = area_top + area.size.height as i32;
-
-        card_x = card_x.clamp(area_left, (area_right - card_w_px).max(area_left));
-        card_y = card_y.clamp(area_top, (area_bottom - card_h_px).max(area_top));
-
-        let space_below = area_bottom - (card_y + card_h_px);
-        let space_above = card_y - area_top;
-        let needed_px = (255.0 * scale).round() as i32;
-        anchor_bottom = space_below < needed_px && space_above > space_below;
+        let min_x = area.position.x - pad_px;
+        let max_x = (area.position.x + area.size.width as i32 - w_px + pad_px).max(min_x);
+        let min_y = area.position.y - pad_px;
+        let max_y = (area.position.y + area.size.height as i32 - h_px + pad_px).max(min_y);
+        x = x.clamp(min_x, max_x);
+        y = y.clamp(min_y, max_y);
     }
 
-    ANCHOR_BOTTOM.store(anchor_bottom, Ordering::Release);
-    let offset_y = if cfg!(target_os = "windows") && anchor_bottom {
-        (win_h_px - card_h_px).max(0)
-    } else {
-        0
-    };
-
     mark_programmatic_move(400);
-    let _ = win.set_position(PhysicalPosition::new(card_x, card_y - offset_y));
+    let _ = win.set_position(PhysicalPosition::new(x, y));
 }

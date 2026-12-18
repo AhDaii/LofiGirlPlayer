@@ -1,6 +1,6 @@
 [package]
 name = "lofi-girl-player"
-version = "0.1.1"
+version = "0.1.2"
 description = "Ultra-lightweight Lofi Girl YouTube live radio floating player"
 authors = ["LofiGirlPlayer"]
 edition = "2021"

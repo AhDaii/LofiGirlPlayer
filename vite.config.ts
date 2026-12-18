@@ -19,6 +19,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'index.html'),
+        drawer: resolve(__dirname, 'drawer.html'),
         settings: resolve(__dirname, 'settings.html'),
       },
     },

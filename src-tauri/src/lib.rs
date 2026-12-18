@@ -10,10 +10,12 @@ use crate::config::{build_http_client, AppConfig, CustomChannelConfig, ProxyMode
 use crate::system::media_controls::{MediaCommand, MediaControlsController};
 use crate::system::tray::{refresh_tray, setup_tray};
 use crate::system::window_manager::{
-    close_settings_window, create_or_show_main_window, current_anchor_state, hide_main_window,
-    is_left_mouse_button_down, is_main_window_visible, is_programmatic_move_active,
-    open_settings_window, resize_main_window, set_drawer_open_region, should_open_drawer_upward,
-    snap_and_get_position, switch_mode_window_size, WindowAnchorState,
+    close_settings_window, commit_hide_drawer as wm_commit_hide_drawer,
+    create_or_show_main_window, current_drawer_state, hide_drawer_immediately, hide_main_window,
+    is_drawer_open, is_left_mouse_button_down, is_main_window_visible, is_programmatic_move_active,
+    mark_drawer_ready, open_drawer_window, open_settings_window, reposition_drawer_if_open,
+    request_close_drawer, snap_and_get_position, switch_mode_window_size,
+    sync_drawer_always_on_top, DrawerStatePayload,
 };
 use crate::youtube::discovery::fetch_lofigirl_live_channels;
 use crate::youtube::{builtin_fallback_channels, channel_from_custom, Channel};
@@ -168,6 +170,12 @@ impl AppController {
 
         // Only emits if windows exist — zero overhead when WebView is destroyed in tray mode
         let _ = app.emit("player-state", &snap);
+        reposition_drawer_if_open(
+            app,
+            snap.config.mini_mode,
+            snap.channels.len(),
+            snap.diagnostics.error.is_some(),
+        );
 
         // Diff tray state before rebuilding OS menu (avoids spamming menu rebuilds on volume drag!)
         let visible = is_main_window_visible(app);
@@ -601,6 +609,7 @@ async fn set_always_on_top(
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(always_on_top);
     }
+    sync_drawer_always_on_top(&app, always_on_top);
     ctrl.save_config_snapshot().await;
     ctrl.broadcast(&app).await;
     Ok(())
@@ -620,35 +629,43 @@ async fn set_mini_mode(
 }
 
 #[tauri::command]
-fn get_window_anchor_state() -> WindowAnchorState {
-    current_anchor_state()
+fn get_drawer_state() -> DrawerStatePayload {
+    current_drawer_state()
 }
 
 #[tauri::command]
-async fn set_drawer_region(
+async fn toggle_drawer(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
-    open: bool,
-    collapsed_height: Option<f64>,
 ) -> Result<(), String> {
-    let mini_mode = ctrl.config.read().await.mini_mode;
-    set_drawer_open_region(&app, open, collapsed_height, mini_mode);
-    Ok(())
+    if is_drawer_open() {
+        request_close_drawer(&app);
+        return Ok(());
+    }
+    let cfg = ctrl.config.read().await.clone();
+    let ch_count = ctrl.channels.read().await.len();
+    let has_err = ctrl.diagnostics.read().await.error.is_some();
+    open_drawer_window(&app, &cfg, ch_count, has_err)
 }
 
 #[tauri::command]
-fn check_drawer_upward(app: AppHandle, extra_height: f64) -> bool {
-    should_open_drawer_upward(&app, extra_height)
+fn close_drawer(app: AppHandle) {
+    request_close_drawer(&app);
 }
 
 #[tauri::command]
-async fn resize_player_window(
-    app: AppHandle,
-    width: f64,
-    height: f64,
-    anchor_bottom: Option<bool>,
-) -> Result<(), String> {
-    resize_main_window(&app, width, height, anchor_bottom.unwrap_or(false))
+fn close_drawer_immediate(app: AppHandle) {
+    hide_drawer_immediately(&app);
+}
+
+#[tauri::command]
+fn drawer_ready(app: AppHandle) {
+    mark_drawer_ready(&app);
+}
+
+#[tauri::command]
+fn commit_hide_drawer(app: AppHandle) {
+    wm_commit_hide_drawer(&app);
 }
 
 #[tauri::command]
@@ -656,11 +673,8 @@ async fn finish_window_drag(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<(), String> {
-    let (snap, mini_mode) = {
-        let cfg = ctrl.config.read().await;
-        (cfg.edge_snap, cfg.mini_mode)
-    };
-    if let Some(pos) = snap_and_get_position(&app, snap, mini_mode) {
+    let snap = ctrl.config.read().await.edge_snap;
+    if let Some(pos) = snap_and_get_position(&app, snap) {
         ctrl.config.write().await.window_position = Some(pos);
         ctrl.save_config_snapshot().await;
     }
@@ -669,11 +683,8 @@ async fn finish_window_drag(
 
 #[tauri::command]
 async fn hide_to_tray(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
-    let (destroy, mini_mode) = {
-        let cfg = ctrl.config.read().await;
-        (cfg.destroy_webview_on_hide, cfg.mini_mode)
-    };
-    if let Some(pos) = hide_main_window(&app, destroy, mini_mode) {
+    let destroy = ctrl.config.read().await.destroy_webview_on_hide;
+    if let Some(pos) = hide_main_window(&app, destroy) {
         ctrl.config.write().await.window_position = Some(pos);
         ctrl.save_config_snapshot().await;
     }
@@ -767,6 +778,7 @@ async fn update_settings(
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.set_always_on_top(new_config.always_on_top);
         }
+        sync_drawer_always_on_top(&app, new_config.always_on_top);
     }
 
     if network_or_quality_changed {
@@ -1023,10 +1035,66 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() != "main" {
+            let label = window.label();
+            if label == "drawer" {
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        request_close_drawer(window.app_handle());
+                    }
+                    // Dismiss channel popover cleanly when user clicks outside BOTH `drawer` and `main`
+                    tauri::WindowEvent::Focused(false) => {
+                        let app = window.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+                            if !is_drawer_open() {
+                                return;
+                            }
+                            let drawer_focused = app
+                                .get_webview_window("drawer")
+                                .and_then(|w| w.is_focused().ok())
+                                .unwrap_or(false);
+                            let main_focused = app
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_focused().ok())
+                                .unwrap_or(false);
+                            if !drawer_focused && !main_focused {
+                                request_close_drawer(&app);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
+            if label != "main" {
                 return;
             }
             match event {
+                // Dismiss open channel popover when focus leaves BOTH `main` and `drawer`
+                tauri::WindowEvent::Focused(false) => {
+                    if is_drawer_open() {
+                        let app = window.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+                            if !is_drawer_open() {
+                                return;
+                            }
+                            let drawer_focused = app
+                                .get_webview_window("drawer")
+                                .and_then(|w| w.is_focused().ok())
+                                .unwrap_or(false);
+                            let main_focused = app
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_focused().ok())
+                                .unwrap_or(false);
+                            if !drawer_focused && !main_focused {
+                                request_close_drawer(&app);
+                            }
+                        });
+                    }
+                }
                 // Keep app running silently in tray if main window is closed
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
@@ -1034,11 +1102,8 @@ pub fn run() {
                     if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
                         let ctrl = ctrl.inner().clone();
                         tauri::async_runtime::spawn(async move {
-                            let (destroy, mini_mode) = {
-                                let cfg = ctrl.config.read().await;
-                                (cfg.destroy_webview_on_hide, cfg.mini_mode)
-                            };
-                            if let Some(pos) = hide_main_window(&app, destroy, mini_mode) {
+                            let destroy = ctrl.config.read().await.destroy_webview_on_hide;
+                            if let Some(pos) = hide_main_window(&app, destroy) {
                                 ctrl.config.write().await.window_position = Some(pos);
                                 ctrl.save_config_snapshot().await;
                             }
@@ -1053,6 +1118,8 @@ pub fn run() {
                         return;
                     }
                     let app = window.app_handle().clone();
+                    // Dismiss channel popover immediately so it never floats detached during drags
+                    hide_drawer_immediately(&app);
                     if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
                         let ctrl = ctrl.inner().clone();
                         let seq = ctrl.drag_move_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1071,11 +1138,8 @@ pub fn run() {
                             {
                                 return;
                             }
-                            let (snap, mini_mode) = {
-                                let cfg = ctrl.config.read().await;
-                                (cfg.edge_snap, cfg.mini_mode)
-                            };
-                            if let Some(pos) = snap_and_get_position(&app, snap, mini_mode) {
+                            let snap = ctrl.config.read().await.edge_snap;
+                            if let Some(pos) = snap_and_get_position(&app, snap) {
                                 ctrl.config.write().await.window_position = Some(pos);
                                 ctrl.save_config_snapshot().await;
                             }
@@ -1096,10 +1160,12 @@ pub fn run() {
             refresh_channels,
             set_always_on_top,
             set_mini_mode,
-            get_window_anchor_state,
-            set_drawer_region,
-            check_drawer_upward,
-            resize_player_window,
+            get_drawer_state,
+            toggle_drawer,
+            close_drawer,
+            close_drawer_immediate,
+            drawer_ready,
+            commit_hide_drawer,
             finish_window_drag,
             hide_to_tray,
             open_settings,
@@ -1124,11 +1190,8 @@ pub fn run() {
 
 async fn toggle_main_window_visibility(app: &AppHandle, ctrl: &Arc<AppController>) {
     if is_main_window_visible(app) {
-        let (destroy, mini_mode) = {
-            let cfg = ctrl.config.read().await;
-            (cfg.destroy_webview_on_hide, cfg.mini_mode)
-        };
-        if let Some(pos) = hide_main_window(app, destroy, mini_mode) {
+        let destroy = ctrl.config.read().await.destroy_webview_on_hide;
+        if let Some(pos) = hide_main_window(app, destroy) {
             ctrl.config.write().await.window_position = Some(pos);
             ctrl.save_config_snapshot().await;
         }

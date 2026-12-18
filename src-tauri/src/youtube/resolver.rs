@@ -4,16 +4,33 @@ use crate::youtube::Channel;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const INNERTUBE_VISITOR_URL: &str =
+    "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+
+pub const ANDROID_VR_USER_AGENT: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 pub const IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iPhone OS 18_3_2 like Mac OS X)";
-const ANDROID_VR_USER_AGENT: &str =
-    "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const ANDROID_USER_AGENT: &str =
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
 const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(25 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolveStrategy {
+    Direct,
+    AndroidVr,
+    Ios,
+    Android,
+    WebWatch,
+    Ytdlp,
+}
 
 #[derive(Debug, Clone)]
 pub enum StreamKind {
@@ -35,6 +52,7 @@ pub enum StreamKind {
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
     pub kind: StreamKind,
+    pub strategy: ResolveStrategy,
     pub user_agent: String,
     pub bitrate_kbps: u32,
     pub codec_label: String,
@@ -49,6 +67,64 @@ impl ResolvedStream {
         let safe_exp = self.expires_in.saturating_sub(Duration::from_secs(15 * 60));
         self.resolved_at.elapsed() < max_cache.min(safe_exp.max(Duration::from_secs(120)))
     }
+}
+
+static VISITOR_DATA_CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
+
+fn visitor_cache() -> &'static RwLock<Option<(String, Instant)>> {
+    VISITOR_DATA_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Clear cached YouTube `visitorData` (called on HTTP 403 recovery or proxy/network change).
+pub async fn invalidate_visitor_data() {
+    *visitor_cache().write().await = None;
+}
+
+async fn get_or_fetch_visitor_data(client: &reqwest::Client) -> Option<String> {
+    {
+        let guard = visitor_cache().read().await;
+        if let Some((ref vd, fetched_at)) = *guard {
+            if fetched_at.elapsed() < VISITOR_DATA_TTL {
+                return Some(vd.clone());
+            }
+        }
+    }
+
+    let payload = json!({
+        "context": {
+            "client": {
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.65.10",
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+
+    let resp = client
+        .post(INNERTUBE_VISITOR_URL)
+        .timeout(Duration::from_secs(6))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", ANDROID_VR_USER_AGENT)
+        .json(&payload)
+        .send()
+        .await
+        .ok()?;
+
+    let body: Value = resp.json().await.ok()?;
+    let vd = body
+        .pointer("/responseContext/visitorData")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    *visitor_cache().write().await = Some((vd.clone(), Instant::now()));
+    Some(vd)
 }
 
 /// Thread-safe prewarm cache for resolved stream endpoints to enable instant channel switching.
@@ -100,6 +176,7 @@ impl StreamResolverCache {
     pub async fn clear(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.entries.write().await.clear();
+        invalidate_visitor_data().await;
     }
 }
 
@@ -111,6 +188,27 @@ pub async fn resolve_channel_stream(
     quality: &AudioQuality,
     proxy_for_ytdlp: &YtdlpProxy,
     ytdlp_custom_path: &str,
+) -> Result<ResolvedStream, String> {
+    resolve_channel_stream_with_skip(
+        client,
+        channel,
+        quality,
+        proxy_for_ytdlp,
+        ytdlp_custom_path,
+        &[],
+    )
+    .await
+}
+
+/// Resolve a Channel while skipping strategies that recently returned HTTP 403/401/410
+/// so streaming sessions immediately rotate to a healthy InnerTube client.
+pub async fn resolve_channel_stream_with_skip(
+    client: &reqwest::Client,
+    channel: &Channel,
+    quality: &AudioQuality,
+    proxy_for_ytdlp: &YtdlpProxy,
+    ytdlp_custom_path: &str,
+    skip_strategies: &[ResolveStrategy],
 ) -> Result<ResolvedStream, String> {
     if let Some(direct) = &channel.direct_url {
         let lower = direct.to_lowercase();
@@ -125,6 +223,7 @@ pub async fn resolve_channel_stream(
         };
         return Ok(ResolvedStream {
             kind,
+            strategy: ResolveStrategy::Direct,
             user_agent: WEB_USER_AGENT.to_string(),
             bitrate_kbps: 128,
             codec_label: "DIRECT".to_string(),
@@ -138,105 +237,94 @@ pub async fn resolve_channel_stream(
         .as_deref()
         .ok_or_else(|| "频道缺少有效的视频 ID 或流地址".to_string())?;
 
+    let visitor_data = get_or_fetch_visitor_data(client).await;
     let mut errors = Vec::new();
 
-    // 1. Primary pure-Rust client: InnerTube IOS (fast, direct audio-only fMP4 itag 140/139 or HLS)
-    match resolve_via_innertube_ios(client, video_id, quality).await {
-        Ok(stream) => return Ok(stream),
-        Err(e) => errors.push(format!("IOS: {e}")),
+    // 1. Primary pure-Rust client: ANDROID_VR 1.65.10 + visitorData
+    //    Direct audio-only fMP4 (itag 140/139), exempt from YouTube iOS PO-Token 403 blocks.
+    if !skip_strategies.contains(&ResolveStrategy::AndroidVr) {
+        match resolve_via_innertube_android_vr(client, video_id, quality, visitor_data.as_deref())
+            .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(e) => errors.push(format!("ANDROID_VR: {e}")),
+        }
     }
 
-    // 2. Secondary pure-Rust client: InnerTube ANDROID_VR
-    match resolve_via_innertube_android_vr(client, video_id, quality).await {
-        Ok(stream) => return Ok(stream),
-        Err(e) => errors.push(format!("ANDROID_VR: {e}")),
+    // 2. Secondary pure-Rust client: InnerTube IOS 20.10.4 + visitorData
+    if !skip_strategies.contains(&ResolveStrategy::Ios) {
+        match resolve_via_innertube_ios(client, video_id, quality, visitor_data.as_deref()).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => errors.push(format!("IOS: {e}")),
+        }
     }
 
-    // 3. Tertiary pure-Rust client: Web watch page ytInitialPlayerResponse (for HLS / direct streams)
-    match resolve_via_web_watch_page(client, video_id, quality).await {
-        Ok(stream) => return Ok(stream),
-        Err(e) => errors.push(format!("WEB: {e}")),
+    // 3. Tertiary pure-Rust client: InnerTube ANDROID 20.10.38 + visitorData
+    if !skip_strategies.contains(&ResolveStrategy::Android) {
+        match resolve_via_innertube_android(client, video_id, quality, visitor_data.as_deref())
+            .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(e) => errors.push(format!("ANDROID: {e}")),
+        }
     }
 
-    // 4. Optional yt-dlp fallback if user installed it or specified a path
-    match resolve_via_ytdlp(video_id, proxy_for_ytdlp, ytdlp_custom_path).await {
-        Ok(stream) => return Ok(stream),
-        Err(e) => errors.push(format!("yt-dlp: {e}")),
+    // 4. Web watch page ytInitialPlayerResponse fallback
+    if !skip_strategies.contains(&ResolveStrategy::WebWatch) {
+        match resolve_via_web_watch_page(client, video_id, quality).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => errors.push(format!("WEB: {e}")),
+        }
+    }
+
+    // 5. Optional yt-dlp fallback if user installed it or specified a path
+    if !skip_strategies.contains(&ResolveStrategy::Ytdlp) {
+        match resolve_via_ytdlp(video_id, proxy_for_ytdlp, ytdlp_custom_path).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => errors.push(format!("yt-dlp: {e}")),
+        }
     }
 
     Err(format!("解析音频流失败 ({})", errors.join(" | ")))
-}
-
-async fn resolve_via_innertube_ios(
-    client: &reqwest::Client,
-    video_id: &str,
-    quality: &AudioQuality,
-) -> Result<ResolvedStream, String> {
-    let payload = json!({
-        "videoId": video_id,
-        "context": {
-            "client": {
-                "clientName": "IOS",
-                "clientVersion": "20.10.4",
-                "deviceMake": "Apple",
-                "deviceModel": "iPhone16,2",
-                "osName": "iPhone",
-                "osVersion": "18.3.2.22D82",
-                "hl": "en",
-                "gl": "US"
-            }
-        }
-    });
-
-    let resp = client
-        .post(INNERTUBE_PLAYER_URL)
-        .timeout(Duration::from_secs(10))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", IOS_USER_AGENT)
-        .header("X-YouTube-Client-Name", "5")
-        .header("X-YouTube-Client-Version", "20.10.4")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("JSON 解析失败: {e}"))?;
-
-    extract_stream_from_player_response(&body, quality, IOS_USER_AGENT)
 }
 
 async fn resolve_via_innertube_android_vr(
     client: &reqwest::Client,
     video_id: &str,
     quality: &AudioQuality,
+    visitor_data: Option<&str>,
 ) -> Result<ResolvedStream, String> {
+    let mut client_ctx = json!({
+        "clientName": "ANDROID_VR",
+        "clientVersion": "1.65.10",
+        "deviceMake": "Oculus",
+        "deviceModel": "Quest 3",
+        "osName": "Android",
+        "osVersion": "12L",
+        "androidSdkVersion": 32,
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(vd) = visitor_data {
+        client_ctx["visitorData"] = Value::String(vd.to_string());
+    }
     let payload = json!({
         "videoId": video_id,
-        "context": {
-            "client": {
-                "clientName": "ANDROID_VR",
-                "clientVersion": "1.62.27",
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
-                "osName": "Android",
-                "osVersion": "12L",
-                "androidSdkVersion": 32,
-                "hl": "en",
-                "gl": "US"
-            }
-        }
+        "context": { "client": client_ctx }
     });
 
-    let resp = client
+    let mut req = client
         .post(INNERTUBE_PLAYER_URL)
         .timeout(Duration::from_secs(10))
         .header("Content-Type", "application/json")
         .header("User-Agent", ANDROID_VR_USER_AGENT)
         .header("X-YouTube-Client-Name", "28")
-        .header("X-YouTube-Client-Version", "1.62.27")
+        .header("X-YouTube-Client-Version", "1.65.10");
+    if let Some(vd) = visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+
+    let resp = req
         .json(&payload)
         .send()
         .await
@@ -247,7 +335,114 @@ async fn resolve_via_innertube_android_vr(
         .await
         .map_err(|e| format!("JSON 解析失败: {e}"))?;
 
-    extract_stream_from_player_response(&body, quality, ANDROID_VR_USER_AGENT)
+    extract_stream_from_player_response(
+        &body,
+        quality,
+        ANDROID_VR_USER_AGENT,
+        ResolveStrategy::AndroidVr,
+    )
+}
+
+async fn resolve_via_innertube_ios(
+    client: &reqwest::Client,
+    video_id: &str,
+    quality: &AudioQuality,
+    visitor_data: Option<&str>,
+) -> Result<ResolvedStream, String> {
+    let mut client_ctx = json!({
+        "clientName": "IOS",
+        "clientVersion": "20.10.4",
+        "deviceMake": "Apple",
+        "deviceModel": "iPhone16,2",
+        "osName": "iPhone",
+        "osVersion": "18.3.2.22D82",
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(vd) = visitor_data {
+        client_ctx["visitorData"] = Value::String(vd.to_string());
+    }
+    let payload = json!({
+        "videoId": video_id,
+        "context": { "client": client_ctx }
+    });
+
+    let mut req = client
+        .post(INNERTUBE_PLAYER_URL)
+        .timeout(Duration::from_secs(10))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", IOS_USER_AGENT)
+        .header("X-YouTube-Client-Name", "5")
+        .header("X-YouTube-Client-Version", "20.10.4");
+    if let Some(vd) = visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+
+    let resp = req
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {e}"))?;
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("JSON 解析失败: {e}"))?;
+
+    extract_stream_from_player_response(&body, quality, IOS_USER_AGENT, ResolveStrategy::Ios)
+}
+
+async fn resolve_via_innertube_android(
+    client: &reqwest::Client,
+    video_id: &str,
+    quality: &AudioQuality,
+    visitor_data: Option<&str>,
+) -> Result<ResolvedStream, String> {
+    let mut client_ctx = json!({
+        "clientName": "ANDROID",
+        "clientVersion": "20.10.38",
+        "osName": "Android",
+        "osVersion": "14",
+        "androidSdkVersion": 34,
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(vd) = visitor_data {
+        client_ctx["visitorData"] = Value::String(vd.to_string());
+    }
+    let payload = json!({
+        "videoId": video_id,
+        "context": { "client": client_ctx }
+    });
+
+    let mut req = client
+        .post(INNERTUBE_PLAYER_URL)
+        .timeout(Duration::from_secs(10))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", ANDROID_USER_AGENT)
+        .header("X-YouTube-Client-Name", "3")
+        .header("X-YouTube-Client-Version", "20.10.38");
+    if let Some(vd) = visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+
+    let resp = req
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {e}"))?;
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("JSON 解析失败: {e}"))?;
+
+    extract_stream_from_player_response(
+        &body,
+        quality,
+        ANDROID_USER_AGENT,
+        ResolveStrategy::Android,
+    )
 }
 
 async fn resolve_via_web_watch_page(
@@ -277,13 +472,14 @@ async fn resolve_via_web_watch_page(
         .ok_or_else(|| "ytInitialPlayerResponse 结构无效".to_string())?;
     let body: Value = serde_json::from_str(json_str).map_err(|e| format!("JSON 失败: {e}"))?;
 
-    extract_stream_from_player_response(&body, quality, WEB_USER_AGENT)
+    extract_stream_from_player_response(&body, quality, WEB_USER_AGENT, ResolveStrategy::WebWatch)
 }
 
 fn extract_stream_from_player_response(
     body: &Value,
     quality: &AudioQuality,
     user_agent: &str,
+    strategy: ResolveStrategy,
 ) -> Result<ResolvedStream, String> {
     let status = body
         .pointer("/playabilityStatus/status")
@@ -358,6 +554,7 @@ fn extract_stream_from_player_response(
 
             return Ok(ResolvedStream {
                 kind,
+                strategy,
                 user_agent: user_agent.to_string(),
                 bitrate_kbps: (*bitrate / 1000).max(48) as u32,
                 codec_label: "AAC".to_string(),
@@ -374,6 +571,7 @@ fn extract_stream_from_player_response(
                 kind: StreamKind::HlsPlaylist {
                     playlist_url: hls_url.to_string(),
                 },
+                strategy,
                 user_agent: user_agent.to_string(),
                 bitrate_kbps: 128,
                 codec_label: "HLS".to_string(),
@@ -468,6 +666,7 @@ async fn resolve_via_ytdlp(
 
     Ok(ResolvedStream {
         kind,
+        strategy: ResolveStrategy::Ytdlp,
         user_agent: WEB_USER_AGENT.to_string(),
         bitrate_kbps,
         codec_label: "YT-DLP".to_string(),

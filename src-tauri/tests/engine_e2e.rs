@@ -6,7 +6,7 @@ use lofi_girl_player_lib::youtube::discovery::{
     extract_balanced_json_object, fetch_lofigirl_live_channels,
 };
 use lofi_girl_player_lib::youtube::resolver::{
-    resolve_channel_stream, ResolvedStream, StreamKind, StreamResolverCache,
+    resolve_channel_stream, ResolveStrategy, ResolvedStream, StreamKind, StreamResolverCache,
 };
 use lofi_girl_player_lib::youtube::{
     classify_theme, extract_youtube_video_id, split_title_subtitle, tint_variants,
@@ -93,6 +93,7 @@ async fn test_resolver_cache_generation_invalidation() {
         kind: StreamKind::Progressive {
             url: "https://example.com/audio.mp3".into(),
         },
+        strategy: ResolveStrategy::AndroidVr,
         user_agent: "test".into(),
         bitrate_kbps: 144,
         codec_label: "AAC".into(),

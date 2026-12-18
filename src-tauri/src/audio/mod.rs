@@ -179,6 +179,8 @@ impl AudioEngine {
         let session_cfg = StreamSessionConfig {
             channel,
             client,
+            proxy_mode: config.proxy_mode.clone(),
+            proxy_url: config.proxy_url.clone(),
             quality: config.audio_quality.clone(),
             proxy_for_ytdlp,
             ytdlp_path: config.ytdlp_path.clone(),

@@ -1,7 +1,8 @@
 use crate::audio::output::{AudioRenderState, CubicResampler};
-use crate::config::{AudioQuality, YtdlpProxy};
+use crate::config::{build_http_client, AudioQuality, ProxyMode, YtdlpProxy};
 use crate::youtube::resolver::{
-    resolve_channel_stream, ResolvedStream, StreamKind, StreamResolverCache,
+    invalidate_visitor_data, resolve_channel_stream_with_skip, ResolveStrategy, ResolvedStream,
+    StreamKind, StreamResolverCache,
 };
 use crate::youtube::Channel;
 use bytes::Bytes;
@@ -29,6 +30,8 @@ const MAX_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
 pub struct StreamSessionConfig {
     pub channel: Channel,
     pub client: reqwest::Client,
+    pub proxy_mode: ProxyMode,
+    pub proxy_url: String,
     pub quality: AudioQuality,
     pub proxy_for_ytdlp: YtdlpProxy,
     pub ytdlp_path: String,
@@ -365,22 +368,36 @@ async fn read_bounded_text(resp: reqwest::Response, max_bytes: usize) -> Result<
     String::from_utf8(bytes.to_vec()).map_err(|e| format!("清单不是有效的 UTF-8 文本: {e}"))
 }
 
+fn is_auth_or_forbidden_error(err: &str) -> bool {
+    err.contains("403") || err.contains("401") || err.contains("410") || err.contains("Forbidden")
+}
+
 /// Main async streaming task for an active channel. Handles resolution, segment prefetching,
-/// persistent decoding, rapid prebuffer fade-in, and automatic recovery/refresh.
+/// persistent decoding, rapid prebuffer fade-in, automatic HTTP 403 client rotation, and recovery.
 pub async fn run_stream_session(mut cfg: StreamSessionConfig) {
     (cfg.on_status)(StreamWorkerEvent::Buffering);
 
     let mut consecutive_failures = 0u32;
+    let mut failed_strategies: Vec<ResolveStrategy> = Vec::new();
 
     while !cfg.stop_flag.load(Ordering::Acquire) {
         let resolved = if let Some(pre) = cfg.pre_resolved.take() {
             pre
         } else {
-            match get_or_resolve_stream(&cfg, consecutive_failures > 0).await {
+            let force_refresh = consecutive_failures > 0 || !failed_strategies.is_empty();
+            match get_or_resolve_stream(&cfg, force_refresh, &failed_strategies).await {
                 Ok(s) => s,
                 Err(e) => {
+                    // If every InnerTube strategy was tried and skipped, reset once with fresh client + visitorData
+                    if !failed_strategies.is_empty() {
+                        failed_strategies.clear();
+                        invalidate_visitor_data().await;
+                        if let Ok(fresh) = build_http_client(&cfg.proxy_mode, &cfg.proxy_url, 15) {
+                            cfg.client = fresh;
+                        }
+                    }
                     consecutive_failures += 1;
-                    if consecutive_failures >= 5 {
+                    if consecutive_failures >= 6 {
                         (cfg.on_status)(StreamWorkerEvent::Error(e));
                         return;
                     }
@@ -392,6 +409,7 @@ pub async fn run_stream_session(mut cfg: StreamSessionConfig) {
             }
         };
 
+        let attempt_started = std::time::Instant::now();
         let result = match &resolved.kind {
             StreamKind::YoutubeLiveFmp4 {
                 base_url,
@@ -412,16 +430,46 @@ pub async fn run_stream_session(mut cfg: StreamSessionConfig) {
         match result {
             Ok(()) => {
                 consecutive_failures = 0;
+                failed_strategies.clear();
                 cfg.cache.invalidate(&cfg.channel.id).await;
             }
             Err(e) => {
-                consecutive_failures += 1;
                 cfg.cache.invalidate(&cfg.channel.id).await;
-                if consecutive_failures >= 6 {
+
+                // If playback ran smoothly for >12s before failing (e.g. URL expired or proxy IP rotated),
+                // treat as a fresh reconnect rather than accumulating previous failures.
+                if attempt_started.elapsed() > Duration::from_secs(12) {
+                    consecutive_failures = 0;
+                    failed_strategies.clear();
+                }
+
+                let mut fast_rotate = false;
+                if is_auth_or_forbidden_error(&e) {
+                    // Clear stale visitorData AND rebuild reqwest::Client to drop any pooled HTTP/2
+                    // connection pinned to a different proxy exit IP!
+                    invalidate_visitor_data().await;
+                    if let Ok(fresh) = build_http_client(&cfg.proxy_mode, &cfg.proxy_url, 15) {
+                        cfg.client = fresh;
+                    }
+                    if resolved.strategy != ResolveStrategy::Direct
+                        && !failed_strategies.contains(&resolved.strategy)
+                    {
+                        failed_strategies.push(resolved.strategy);
+                        fast_rotate = true;
+                    }
+                }
+
+                consecutive_failures += 1;
+                if consecutive_failures >= 7 {
                     (cfg.on_status)(StreamWorkerEvent::Error(e));
                     return;
                 }
-                let backoff = reconnect_backoff(consecutive_failures);
+
+                let backoff = if fast_rotate {
+                    Duration::from_millis(350)
+                } else {
+                    reconnect_backoff(consecutive_failures)
+                };
                 (cfg.on_status)(StreamWorkerEvent::Reconnecting(e));
                 sleep_interruptible(backoff, &cfg.stop_flag).await;
             }
@@ -442,19 +490,21 @@ fn reconnect_backoff(attempt: u32) -> Duration {
 async fn get_or_resolve_stream(
     cfg: &StreamSessionConfig,
     force_refresh: bool,
+    skip_strategies: &[ResolveStrategy],
 ) -> Result<ResolvedStream, String> {
-    if !force_refresh {
+    if !force_refresh && skip_strategies.is_empty() {
         if let Some(cached) = cfg.cache.get_fresh(&cfg.channel.id).await {
             return Ok(cached);
         }
     }
 
-    let resolved = resolve_channel_stream(
+    let resolved = resolve_channel_stream_with_skip(
         &cfg.client,
         &cfg.channel,
         &cfg.quality,
         &cfg.proxy_for_ytdlp,
         &cfg.ytdlp_path,
+        skip_strategies,
     )
     .await?;
 
